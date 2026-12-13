@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from nexuscode.config import load_config
+from nexuscode.errors import ConfigurationError
+
+
+class ConfigTests(unittest.TestCase):
+    def test_reads_toml_and_resolves_secret_only_from_environment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_dir = root / ".nexuscode"
+            config_dir.mkdir()
+            (config_dir / "config.toml").write_text(
+                '[provider]\nbase_url = "https://api.example/v1"\n'
+                'api_key_env = "UNIT_TEST_SECRET"\nmodel = "nim-test"\n'
+                "context_window = 16000\nmax_output_tokens = 2000\n"
+                "[agent]\nmax_model_calls = 10\nmax_context_chars = 40000\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"UNIT_TEST_SECRET": "do-not-store"}):
+                config = load_config(root)
+                self.assertEqual(config.provider.model, "nim-test")
+                self.assertEqual(config.provider.api_key(), "do-not-store")
+                self.assertEqual(config.agent.max_model_calls, 10)
+                self.assertFalse(hasattr(config.provider, "api_key_value"))
+
+    def test_loads_mcp_argv_and_environment_variable_references(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_dir = root / ".nexuscode"
+            config_dir.mkdir()
+            (config_dir / "config.toml").write_text(
+                '[mcp_servers.demo]\ncommand = ["python3", "-m", "demo_server"]\n'
+                'cwd = "."\ntimeout_seconds = 12\n'
+                'env_vars = { API_TOKEN = "HOST_MCP_TOKEN" }\n',
+                encoding="utf-8",
+            )
+            config = load_config(root)
+            self.assertEqual(config.mcp_servers[0].name, "demo")
+            self.assertEqual(
+                config.mcp_servers[0].command, ("python3", "-m", "demo_server")
+            )
+            self.assertEqual(
+                config.mcp_servers[0].env_vars["API_TOKEN"], "HOST_MCP_TOKEN"
+            )
+            self.assertEqual(config.mcp_servers[0].timeout_seconds, 12.0)
+
+    def test_loads_loopback_mcp_http_and_rejects_unencrypted_remote(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_dir = root / ".nexuscode"
+            config_dir.mkdir()
+            config_file = config_dir / "config.toml"
+            config_file.write_text(
+                '[mcp_servers.http_demo]\ntransport = "http"\n'
+                'url = "http://127.0.0.1:8080/mcp"\n'
+                'headers_env = { Authorization = "MCP_HTTP_AUTH" }\n',
+                encoding="utf-8",
+            )
+            config = load_config(root)
+            self.assertEqual(config.mcp_servers[0].transport, "http")
+            self.assertEqual(
+                config.mcp_servers[0].headers_env["Authorization"], "MCP_HTTP_AUTH"
+            )
+
+            config_file.write_text(
+                '[mcp_servers.remote]\ntransport = "http"\n'
+                'url = "http://example.invalid/mcp"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigurationError):
+                load_config(root)
+
+    def test_rejects_output_budget_that_exceeds_context_window(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_dir = root / ".nexuscode"
+            config_dir.mkdir()
+            (config_dir / "config.toml").write_text(
+                "[provider]\ncontext_window = 1024\nmax_output_tokens = 1024\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigurationError):
+                load_config(root)
+
+
+if __name__ == "__main__":
+    unittest.main()

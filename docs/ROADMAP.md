@@ -14,8 +14,8 @@ A phase is complete only when working code, tests and matching docs exist. Mock/
 
 - [x] Bounded JSON Schema argument validation shared by built-in and registered MCP tools (common object/array/string/numeric constraints, local references, combinators, and fail-closed handling of malformed arguments).
 - [x] Filesystem tools: edit/delete/name search/patch/move/mkdir; hash preconditions/conflict handling, bounded files and before-images, atomic replacement, approval, private recoverable change history/rollback.
-- [ ] SSRF-safe `http_fetch` with GET/POST, MIME/size/timeout/retry/cache controls and redirect destination validation.
-- [ ] Replaceable `web_search` providers, sourced results and untrusted-result boundaries.
+- [x] SSRF-resistant `http_fetch` with GET/POST, bounded MIME/size/deadline/retry/cache controls, DNS-pinned public destinations, manual redirects, POST/cross-origin approval, and local adversarial tests.
+- [x] Replaceable `web_search` providers (Brave adapter by default), sourced result URLs, environment-only API credentials, and explicit untrusted-result boundaries; provider behavior is mock-tested, not live-verified.
 - [ ] Replaceable browser backend; remote-CDP target, mock protocol tests, gated state-changing actions; live browser remains unverified here.
 - [ ] `ask_user` request/answer persistence without model polling.
 - [ ] Managed background commands and optional PTY (`terminal_start/write/read/resize/stop`) with process cleanup and separate output streams.
@@ -71,7 +71,7 @@ A phase is complete only when working code, tests and matching docs exist. Mock/
 ## Current validation caveats
 
 - Phase 1 baseline: 42 `unittest` cases passed; Ruff format/lint, `compileall`, `pip check`, editable install, and canonical/legacy CLI smoke checks passed in `.venv`.
-- Current full suite: 59 `unittest` cases pass, including ToolEngine schema validation, bounded file changes/rollback, path/symlink and conflict cases, named-pipe search handling, and MCP registration through the shared validator. Ruff, `compileall`, `pip check`, and `git diff --check` pass. Phase 2 remains in progress: web search/fetch, browser, ask-user, and managed terminal/PTY work is not yet complete.
+- Current full suite: 77 `unittest` cases pass, including ToolEngine schema validation, bounded file changes/rollback, local SSRF/redirect/MIME/cache/deadline tests, IPv4/IPv6 policy, pinned Host/TLS identity, provider HTTP failure/size bounds, provider injection, untrusted web-result boundaries, and MCP registration through the shared validator. Ruff, `compileall`, `pip check`, and `git diff --check` pass. The web adapters are mock/local tested only; no live Brave search request is claimed. Python's synchronous host DNS resolver cannot be interrupted by the configured socket deadline. Phase 2 remains in progress: browser, ask-user, and managed terminal/PTY work is not yet complete.
 - No live NIM/OpenAI/Anthropic request or third-party MCP server has been validated; current MCP HTTP supports synchronous POST JSON/SSE, not long-lived GET/reconnect.
 - The worker is Linux x86_64, not Android/Termux, and has no installed browser binary. CDP remote browser support will be local-mock-tested first; real browser operation remains unverified.
 - No Web/Desktop API exists yet; no OS-level sandbox is provided. Authentication is mandatory before any future non-loopback service is exposed.

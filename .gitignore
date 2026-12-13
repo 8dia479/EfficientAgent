@@ -10,6 +10,7 @@ venv/
 htmlcov/
 build/
 dist/
+.efficientagent/
 .nexuscode/
 .env
 .env.*

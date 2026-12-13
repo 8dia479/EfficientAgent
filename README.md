@@ -1,26 +1,26 @@
-# NexusCode
+# EfficientAgent
 
-NexusCode is an independent, modular coding-agent project. It is being built in verified stages; this repository currently contains the first runnable core slice, not a claim that every target feature is complete.
+EfficientAgent is an independent, modular AI coding-agent runtime. It is being developed in verified phases; this repository contains a runnable core, not a claim that every Codex- or Claude Code-style capability is complete. It is based on public interfaces and documentation, not proprietary implementations.
 
-## Current stage
+The canonical Python package and CLI are `efficientagent`. The former `nexuscode` Python namespace, CLI entry point, `.nexuscode` state/config location, and `NEXUSCODE_*` environment variables remain available as migration compatibility paths.
 
-Implemented and covered by the standard-library test suite:
+## Implemented today
 
-- Provider abstraction with an OpenAI-compatible HTTP implementation (usable with NVIDIA NIM and other compatible endpoints).
-- A multi-step agent loop that executes all tool calls returned in one model response as one batch.
-- Model-call budgets, per-task in-flight request deduplication, and configurable pacing.
-- Context compression with tool-schema-aware approximate token budgeting and provider usage tracking.
-- Workspace-confined file tools and explicitly approved writes/commands.
-- SQLite session checkpoints, resume, and conservative handling of interrupted side-effecting tools.
-- Selective `SKILL.md` discovery/loading and root-level `AGENTS.md` / `CLAUDE.md` guidance compatibility.
-- MCP stdio plus HTTP POST JSON/SSE response handling, session headers, paginated tool discovery, per-call approval, and resource/prompt queries.
-- A CLI that uses the same runtime as future interfaces.
+Covered by the standard-library test suite:
 
-See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for the environment audit, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component contracts and risks, and [docs/ROADMAP.md](docs/ROADMAP.md) for stage status. MCP long-lived GET event streams/reconnect, subagents, hooks, web/desktop clients, and stronger isolation remain future work.
+- Provider-neutral agent runtime and OpenAI-compatible HTTP provider (usable with compatible NVIDIA NIM endpoints when the selected model supports tool calling).
+- Multi-step runs, batched tool calls, conservative model-call budgets, in-flight request deduplication, and approximate plus provider-reported token usage.
+- SQLite session checkpoints/resume and conservative recovery for interrupted side-effecting tools.
+- Workspace-confined file listing/reading/text search and approval-gated atomic writes; argv-based, approval-gated command execution with timeout and bounded output.
+- Selective `SKILL.md` discovery/loading and root-level `AGENTS.md` / `CLAUDE.md` guidance.
+- MCP stdio and synchronous HTTP POST JSON/SSE responses, session headers, tool discovery, resource/prompt queries, and approval checks.
+- A CLI backed by the shared runtime.
 
-## Run from a checkout
+Not yet implemented: full filesystem/edit/patch tooling, web search/fetch, browser automation, interactive question/PTY workflows, hooks, MCP long-lived GET/reconnect, autonomous task plans, subagents, full provider matrix/cost accounting, authenticated Web/API/Desktop clients, and OS-level sandboxing. See [docs/MISSION_PLAN.md](docs/MISSION_PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Python 3.11+ is required; the runtime has no mandatory third-party dependencies.
+## Install and test
+
+Python 3.11+ is required; the runtime currently has no mandatory third-party dependencies.
 
 ```sh
 python3 -m venv .venv
@@ -29,13 +29,17 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-Set an API key through the environment (never commit it):
+The canonical entry point is `efficientagent`; `nexuscode` remains an alias during migration.
+
+## Configuration
+
+Set credentials only in the environment, never in prompts, source control, or TOML:
 
 ```sh
 export NVIDIA_API_KEY='…'
 ```
 
-Create `.nexuscode/config.toml`:
+Create `.efficientagent/config.toml`:
 
 ```toml
 [provider]
@@ -52,31 +56,37 @@ max_total_calls = 100
 max_context_chars = 80000
 max_tool_result_chars = 16000
 
-# Optional: configured MCP servers start only after an interactive approval.
+# Optional stdio MCP server (started only after interactive approval).
 [mcp_servers.local_tools]
 command = ["python3", "-m", "your_mcp_server"]
 cwd = "."
 timeout_seconds = 30
-# Map server-visible names to host environment variable names; do not put secret values here.
+# Map child-visible names to host environment variable names, not secret values.
 env_vars = { API_TOKEN = "LOCAL_MCP_API_TOKEN" }
 
-# Alternative HTTP server (local HTTP is allowed only for loopback hosts):
+# Alternative HTTP MCP server (cleartext HTTP is allowed only for loopback).
 # [mcp_servers.local_http]
 # transport = "http"
 # url = "http://127.0.0.1:9000/mcp"
 # headers_env = { Authorization = "LOCAL_MCP_AUTH_HEADER" }
 ```
 
-The model ID is endpoint-specific; configure it from the provider's current model catalog. For an OpenAI-compatible endpoint, set `base_url`, `api_key_env`, and `model` accordingly. A local endpoint may leave `api_key_env` empty. Scheduler budgets count logical model requests; transient provider retries can issue additional HTTP attempts, so use `max_retries = 0` when strict attempt limits matter. MCP server connections are established for each `run` / `resume`; stdio process startup, HTTP connection, remote tool invocations, and resource/prompt reads require approval. MCP HTTP endpoints require HTTPS except for loopback, and redirects are not followed; the current HTTP transport supports synchronous POST JSON/SSE responses, not long-lived GET streams or reconnect recovery. `nexuscode --project . mcp` lists configured server names without launching them.
+If `.efficientagent/config.toml` is absent, an existing `.nexuscode/config.toml` is read for migration. New projects should use `.efficientagent`. `EFFICIENTAGENT_BASE_URL`, `EFFICIENTAGENT_MODEL`, `EFFICIENTAGENT_API_KEY_ENV`, and `EFFICIENTAGENT_API_KEY` are the canonical environment names; selected `NEXUSCODE_*` names are retained as fallback compatibility.
+
+The provider model ID is endpoint-specific; configure it from the provider's current model catalog. Scheduler budgets count logical model requests; provider retries may add HTTP attempts, so use `max_retries = 0` when strict attempt limits matter. MCP connections, remote tool calls, resource reads, and prompt retrieval require approval. MCP HTTP requires HTTPS except for loopback, blocks redirects, and currently supports synchronous POST JSON/SSE—not long-lived GET streams or reconnect recovery.
+
+## CLI
 
 ```sh
-nexuscode --project . run "Inspect the project and propose a small improvement"
-nexuscode --project . sessions
-nexuscode --project . resume SESSION_ID
+efficientagent --project . run "Inspect the project and propose a small improvement"
+efficientagent --project . sessions
+efficientagent --project . resume SESSION_ID
+efficientagent --project . skills
+efficientagent --project . mcp
 ```
 
-Writes, shell commands, MCP server startup, each MCP tool invocation, and MCP resource/prompt reads require interactive approval. Use `--no-approve` to deny these operations in non-interactive automation. Do not expose a provider key in prompts or tool arguments.
+Writes, shell commands, MCP startup, MCP tool calls, and MCP resource/prompt reads require interactive approval. Use `--no-approve` to deny those operations in non-interactive automation. This approval model is not an OS sandbox. The CLI is currently a task/session interface; interactive chat, cancellation controls, remote API, and UI clients remain planned.
 
-## Development note
+## Development status
 
-The current sandbox does not have pytest, FastAPI, or tkinter, and its system Python follows PEP 668. Tests therefore use `unittest`; optional web and desktop implementations are not represented as complete or tested here. A virtual environment can be used for optional dependencies in later stages.
+Core tests use `unittest`. No live NIM/provider request or third-party MCP interoperability test has been run. Browser automation is being designed around a replaceable backend; see the environment audit for the actual sandbox constraints and the remote-CDP fallback plan.

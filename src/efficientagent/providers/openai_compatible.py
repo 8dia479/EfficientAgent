@@ -22,11 +22,11 @@ class OpenAICompatibleProvider:
         self.config = config
         if not config.base_url:
             raise ConfigurationError(
-                "Set provider.base_url in .nexuscode/config.toml or NEXUSCODE_BASE_URL"
+                "Set provider.base_url in .efficientagent/config.toml or EFFICIENTAGENT_BASE_URL"
             )
         if not config.model:
             raise ConfigurationError(
-                "Set provider.model in .nexuscode/config.toml or NEXUSCODE_MODEL"
+                "Set provider.model in .efficientagent/config.toml or EFFICIENTAGENT_MODEL"
             )
         parsed = urllib.parse.urlparse(config.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:

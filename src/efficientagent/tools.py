@@ -46,6 +46,7 @@ class ToolEngine:
             "venv",
             "node_modules",
             "__pycache__",
+            ".efficientagent",
             ".nexuscode",
             "dist",
             "build",
@@ -220,7 +221,7 @@ class ToolEngine:
             raise ToolExecutionError("path is outside the project workspace") from exc
         if relative.parts and (relative.parts[0] == ".git" or ".git" in relative.parts):
             raise ToolExecutionError("access to .git metadata is blocked")
-        if relative.parts and relative.parts[0] == ".nexuscode":
+        if relative.parts and relative.parts[0] in {".efficientagent", ".nexuscode"}:
             raise ToolExecutionError(
                 "access to the agent's private state directory is blocked"
             )
@@ -430,7 +431,7 @@ class ToolEngine:
                 pass
 
         reader = threading.Thread(
-            target=drain_output, name="nexuscode-command-output", daemon=True
+            target=drain_output, name="efficientagent-command-output", daemon=True
         )
         reader.start()
         timed_out = False

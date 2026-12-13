@@ -16,7 +16,7 @@ from .mcp import MCPServerConfig
 @dataclass(frozen=True)
 class ProviderConfig:
     base_url: str = ""
-    api_key_env: str = "NEXUSCODE_API_KEY"
+    api_key_env: str = "EFFICIENTAGENT_API_KEY"
     model: str = ""
     context_window: int = 32768
     max_output_tokens: int = 4096
@@ -25,7 +25,12 @@ class ProviderConfig:
     retry_base_seconds: float = 0.5
 
     def api_key(self) -> str | None:
-        return os.environ.get(self.api_key_env) if self.api_key_env else None
+        if not self.api_key_env:
+            return None
+        value = os.environ.get(self.api_key_env)
+        if value is None and self.api_key_env == "EFFICIENTAGENT_API_KEY":
+            return os.environ.get("NEXUSCODE_API_KEY")
+        return value
 
 
 @dataclass(frozen=True)
@@ -69,9 +74,18 @@ def _positive_number(value: Any, name: str, *, allow_zero: bool = False) -> floa
 
 
 def load_config(project_root: Path, config_path: Path | None = None) -> AppConfig:
-    """Load `.nexuscode/config.toml`, then apply documented environment overrides."""
+    """Load `.efficientagent/config.toml`, then apply documented environment overrides."""
     root = project_root.resolve()
-    path = config_path or root / ".nexuscode" / "config.toml"
+    if config_path is not None:
+        path = config_path
+    else:
+        current_config = root / ".efficientagent" / "config.toml"
+        legacy_config = root / ".nexuscode" / "config.toml"
+        path = (
+            current_config
+            if current_config.exists() or not legacy_config.exists()
+            else legacy_config
+        )
     raw: dict[str, Any] = {}
     if path.exists():
         try:
@@ -136,11 +150,21 @@ def load_config(project_root: Path, config_path: Path | None = None) -> AppConfi
                 f"Invalid MCP server configuration {server_name!r}: {exc}"
             ) from exc
 
-    base_url = os.environ.get("NEXUSCODE_BASE_URL", str(p.get("base_url", ""))).strip()
-    model = os.environ.get("NEXUSCODE_MODEL", str(p.get("model", ""))).strip()
-    api_key_env = os.environ.get(
-        "NEXUSCODE_API_KEY_ENV", str(p.get("api_key_env", "NEXUSCODE_API_KEY"))
-    ).strip()
+    base_url = os.environ.get("EFFICIENTAGENT_BASE_URL")
+    if base_url is None:
+        base_url = os.environ.get("NEXUSCODE_BASE_URL", str(p.get("base_url", "")))
+    model = os.environ.get("EFFICIENTAGENT_MODEL")
+    if model is None:
+        model = os.environ.get("NEXUSCODE_MODEL", str(p.get("model", "")))
+    api_key_env = os.environ.get("EFFICIENTAGENT_API_KEY_ENV")
+    if api_key_env is None:
+        api_key_env = os.environ.get(
+            "NEXUSCODE_API_KEY_ENV",
+            str(p.get("api_key_env", "EFFICIENTAGENT_API_KEY")),
+        )
+    base_url = base_url.strip()
+    model = model.strip()
+    api_key_env = api_key_env.strip()
     if api_key_env and not api_key_env.replace("_", "").isalnum():
         raise ConfigurationError(
             "provider.api_key_env must be an environment variable name"

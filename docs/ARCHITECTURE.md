@@ -1,6 +1,8 @@
-# NexusCode — Architecture and feasibility
+# EfficientAgent — Architecture and feasibility
 
-**Status:** design baseline for verified stages 1–2. Interfaces are intentionally small and Python 3.11 / standard-library compatible. This document distinguishes implemented behavior from planned work.
+**Status:** verified core baseline; the autonomous-development mission is in progress. Interfaces remain Python 3.11 / standard-library compatible unless an optional adapter is explicitly enabled. This document distinguishes implemented behavior from planned work.
+
+The canonical import package is `efficientagent`; the old `nexuscode` namespace and CLI remain compatibility shims. New project state/configuration uses `.efficientagent/`. Existing `.nexuscode/` state/configuration is still read where available so the rename does not discard user sessions.
 
 ## 1. Feasibility and constraints
 

@@ -1,57 +1,76 @@
-# NexusCode — staged roadmap
+# EfficientAgent roadmap
 
-Status is intentionally conservative. **Done** means code exists and the listed local tests pass; it does not imply live provider or production security validation.
+A phase is complete only when working code, tests and matching docs exist. Mock/local tests are not live-provider, live-browser, production-security or third-party interoperability evidence. See [MISSION_PLAN.md](MISSION_PLAN.md) for the initial inventory and environment decision.
 
-## Stage 0 — environment, architecture, feasibility
+## Phase 1 — repository and identity (complete)
 
-- [x] Inspect OS, Python/Node, available tools, package installation constraints, and repository state.
-- [x] Establish module contracts, security assumptions, optimization policy, dependency strategy, and risk boundaries in `ARCHITECTURE.md`.
-- [x] Record staged implementation and validation plan here.
+- [x] Confirm current branch, local/remote HEAD and source inventory.
+- [x] Record capability gaps and the nine-phase implementation plan.
+- [x] Make `efficientagent` the canonical Python package, installed project and CLI.
+- [x] Preserve the former `nexuscode` import/CLI, config, state and Skills paths as compatibility fallbacks.
+- [x] Run existing tests plus identity/migration tests; build/install and CLI smoke checks.
 
-## Stage 1 — minimal verified runtime (locally complete)
+## Phase 2 — ToolEngine and interactive tools (in progress)
 
-- [x] Typed provider contract and OpenAI-compatible HTTP adapter, including configurable NIM-compatible endpoints.
-- [x] Agent loop with multi-tool batching, SQLite checkpoints, resume, and interrupted-side-effect handling.
-- [x] Call-budget/in-flight deduplication scheduler, context pruning, approximate and provider-reported token accounting.
-- [x] Permission-gated workspace tools and command-based CLI; output and execution time are bounded.
-- [x] Selective SKILL.md discovery/loading and root-level AGENTS.md / CLAUDE.md compatibility.
-- [x] Standard-library unit tests, compile check, editable install, CLI entry-point/session/skills smoke tests.
-- [ ] Optional live-provider smoke test; no provider credentials/model were supplied, so this remains unverified.
+- [ ] JSON Schema argument validation shared by built-in and MCP tools.
+- [ ] Complete filesystem tools: edit/delete/name search/patch/move/mkdir; preconditions/conflict handling, bounded size, atomic writes, approval, recoverable change history/rollback.
+- [ ] SSRF-safe `http_fetch` with GET/POST, MIME/size/timeout/retry/cache controls and redirect destination validation.
+- [ ] Replaceable `web_search` providers, sourced results and untrusted-result boundaries.
+- [ ] Replaceable browser backend; remote-CDP target, mock protocol tests, gated state-changing actions; live browser remains unverified here.
+- [ ] `ask_user` request/answer persistence without model polling.
+- [ ] Managed background commands and optional PTY (`terminal_start/write/read/resize/stop`) with process cleanup and separate output streams.
 
-## Stage 2 — extension runtime (in progress)
+## Phase 3 — Skills, hooks and MCP completion
 
-- [x] MCP stdio lifecycle, paginated discovery, registration/unregistration, resources/prompts and per-server/tool permissions.
-- [x] MCP HTTP POST JSON/SSE responses, session/protocol headers, auth-by-environment reference, and redirect/TLS checks (local fixture only).
-- [ ] Long-lived HTTP GET event streams, reconnect/session recovery, and third-party server interoperability.
-- [ ] Rich skill metadata/versioning/composition and safe custom-command mapping.
-- [ ] Hook lifecycle, permission policy rules and auditable event log.
-- [ ] Provider-specific rate limits/retry telemetry, prompt-cache hints, and persistent usage accounting.
+- [ ] YAML-compatible Skill metadata, version/permission enforcement, automatic selection and token-cost tracking.
+- [ ] Bounded, non-recursive lifecycle hooks with approvals and audit results.
+- [ ] MCP Streamable HTTP GET/SSE, cancellation/progress, session reconnect and error recovery.
+- [ ] Server-specific MCP policies and third-party interoperability fixtures; live tests only when a real external endpoint is available.
 
-## Stage 3 — autonomous coding workflow
+## Phase 4 — Codex-style workflow
 
-- [ ] Stronger project/repository analysis, diff-aware edits, review/debug/test recovery.
-- [ ] Git status/diff/branch safety policies and task checkpoints for long-running work.
-- [ ] File-context fingerprints, reusable result cache with content/config invalidation.
-- [ ] Subagent roles (research/coding/testing/review/debugging), isolated contexts and shared call budget.
-- [ ] Priority scheduler and bounded, provider-aware agent concurrency.
-- [ ] OS-level sandbox option and explicit risk validation.
+- [ ] Durable plans/subtasks, progress, retries, cancellation and task budgets.
+- [ ] Diff/patch history, Git status/diff/branch/commit tools and review before risky Git changes.
+- [ ] Code review for bugs, regressions, security and test gaps.
+- [ ] Shared-budget subagents with isolated contexts, bounded concurrency, file reservations and conflict resolution.
 
-## Stage 4 — user interfaces
+## Phase 5 — Claude Code-style workflow
 
-- [ ] Authenticated local Web UI/API sharing the same runtime, with project authorization and live event stream.
-- [ ] Desktop client sharing the runtime API; assess available packaging/display dependencies.
-- [ ] CLI session/provider/MCP/skill management, usage report and resume ergonomics.
-- [ ] UI/API integration and security tests; never claim external exposure safe without auth tests.
+- [ ] Parent/project/user `CLAUDE.md` and `AGENTS.md` hierarchy, precedence and deduplication under context budgets.
+- [ ] Interactive planning, tool approval, follow-up questions and resume, all on the shared runtime.
+- [ ] Skills, hooks and project understanding integrated with enforced permissions.
 
-## Stage 5 — compatibility, hardening, release
+## Phase 6 — provider and efficiency systems
 
-- [ ] Provider matrix: NVIDIA NIM, OpenAI, Anthropic, OpenRouter, generic OpenAI-compatible, local server.
-- [ ] AGENTS.md / CLAUDE.md / skill compatibility fixtures and documented deviations.
-- [ ] Threat modeling, fuzz/error tests, interruption testing, migration/versioning, packaging.
-- [ ] Per-provider live contract tests, measured token/call reduction benchmarks, release checklist.
+- [ ] Capability-based adapters for OpenAI-compatible APIs, Anthropic, NIM, OpenRouter and local compatible servers.
+- [ ] Streaming, rate-limit telemetry, retry/fallback policies and token/context capabilities.
+- [ ] Durable provider usage, cost estimates, cache-hit metrics, completion/tool-result caching and invalidation.
+- [ ] Measured token/call savings without quality regressions; maintain conservative sequential model scheduling by default.
+
+## Phase 7 — API and interfaces
+
+- [ ] Authenticated local API with Session/Message/Task/Tool/Approval/Provider/Skill/MCP/Event operations.
+- [ ] Web UI using the shared runtime, with project authorization, diff/approval/event/usage views.
+- [ ] Desktop client uses the same runtime; no duplicate agent loop.
+- [ ] No unauthenticated non-loopback exposure; test authentication and authorization boundaries.
+
+## Phase 8 — integrated hardening
+
+- [ ] Adversarial path/symlink/TOCTOU, SSRF/redirect, secret-leak, prompt-injection, loop, race and process-cleanup tests.
+- [ ] Interruption/resume and cache-invalidation tests.
+- [ ] Optional OS sandbox investigation/validation; human approval is not a sandbox.
+- [ ] Browser/MCP/provider live contracts only where environment and credentials permit.
+
+## Phase 9 — release readiness
+
+- [ ] Compatibility/migration guides, install/upgrade testing, packaging and release checklist.
+- [ ] Full integration/security suite and cost/performance benchmark evidence.
+- [ ] Final acceptance matrix with each unsupported capability and its reason clearly stated.
+- [ ] All implementation commits pushed to the active branch.
 
 ## Current validation caveats
 
-- The initial sandbox has Python 3.11.2, no pytest/FastAPI/tkinter, and system pip is PEP-668-managed. Core tests use `unittest` and avoid third-party packages.
-- No API credentials were supplied; live NIM/OpenAI/Anthropic requests are not validated by local unit tests.
-- MCP stdio and HTTP are tested only against local fixtures; interoperability with third-party servers and long-lived GET event streams are not yet verified. Hooks, subagents, Desktop/Web UI, isolation sandbox, and production authentication remain unimplemented.
+- Phase 1: 42 `unittest` cases passed; Ruff format/lint, `compileall`, `pip check`, editable install, and canonical/legacy CLI smoke checks passed in `.venv`.
+- No live NIM/OpenAI/Anthropic request or third-party MCP server has been validated; current MCP HTTP supports synchronous POST JSON/SSE, not long-lived GET/reconnect.
+- The worker is Linux x86_64, not Android/Termux, and has no installed browser binary. CDP remote browser support will be local-mock-tested first; real browser operation remains unverified.
+- No Web/Desktop API exists yet; no OS-level sandbox is provided. Authentication is mandatory before any future non-loopback service is exposed.

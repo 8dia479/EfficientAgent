@@ -40,10 +40,12 @@ class SkillManager:
     def default_roots(project_root: Path) -> tuple[Path, ...]:
         home = Path.home()
         return (
-            project_root / ".nexuscode" / "skills",
+            project_root / ".efficientagent" / "skills",
+            project_root / ".nexuscode" / "skills",  # Legacy location.
             project_root / ".agents" / "skills",
             project_root / ".claude" / "skills",
-            home / ".config" / "nexuscode" / "skills",
+            home / ".config" / "efficientagent" / "skills",
+            home / ".config" / "nexuscode" / "skills",  # Legacy location.
             home / ".claude" / "skills",
         )
 

@@ -12,7 +12,7 @@ from typing import Any
 from .agent import AgentRuntime
 from .config import AppConfig, load_config
 from .context import ContextManager
-from .errors import ConfigurationError, NexusCodeError
+from .errors import ConfigurationError, EfficientAgentError
 from .mcp import MCPManager
 from .providers.openai_compatible import OpenAICompatibleProvider
 from .scheduler import ModelScheduler
@@ -36,9 +36,16 @@ def _approval(operation: str, details: Mapping[str, Any]) -> bool:
 
 
 def _session_store(project: Path) -> SessionStore:
-    state_dir = project / ".nexuscode"
+    current_state = project / ".efficientagent"
+    legacy_state = project / ".nexuscode"
+    state_dir = (
+        current_state
+        if current_state.exists()
+        or not (legacy_state.exists() or legacy_state.is_symlink())
+        else legacy_state
+    )
     if state_dir.is_symlink():
-        raise ConfigurationError(".nexuscode must not be a symlink")
+        raise ConfigurationError(f"{state_dir.name} must not be a symlink")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         state_dir.chmod(0o700)
@@ -105,7 +112,7 @@ def _build_runtime(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="nexuscode", description="NexusCode coding-agent CLI"
+        prog="efficientagent", description="EfficientAgent coding-agent CLI"
     )
     parser.add_argument(
         "--project",
@@ -191,8 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             mcp_manager.close()
             store.close()
-    except (ConfigurationError, NexusCodeError, ValueError) as exc:
-        print(f"nexuscode: {exc}", file=sys.stderr)
+    except (ConfigurationError, EfficientAgentError, ValueError) as exc:
+        print(f"efficientagent: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print(

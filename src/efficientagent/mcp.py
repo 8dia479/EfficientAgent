@@ -24,7 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .errors import NexusCodeError, ToolExecutionError
+from .errors import EfficientAgentError, ToolExecutionError
 from .models import ToolDefinition
 from .tools import ToolEngine
 
@@ -37,7 +37,7 @@ _MAX_TOOL_DESCRIPTION_CHARS = 1200
 _MAX_RPC_LINE_CHARS = 2_000_000
 
 
-class MCPError(NexusCodeError):
+class MCPError(EfficientAgentError):
     """Raised when an MCP server or JSON-RPC operation fails."""
 
 
@@ -273,7 +273,7 @@ class MCPStdioClient:
                 ) from None
             self._reader = threading.Thread(
                 target=self._read_stdout,
-                name=f"nexuscode-mcp-{self.config.name}",
+                name=f"efficientagent-mcp-{self.config.name}",
                 daemon=True,
             )
             self._reader.start()
@@ -284,7 +284,7 @@ class MCPStdioClient:
                     {
                         "protocolVersion": _MCP_PROTOCOL_VERSION,
                         "capabilities": {},
-                        "clientInfo": {"name": "NexusCode", "version": "0.1.0"},
+                        "clientInfo": {"name": "EfficientAgent", "version": "0.1.0"},
                     },
                 )
                 if not isinstance(result, dict):
@@ -312,7 +312,7 @@ class MCPStdioClient:
         try:
             for line in iter(process.stdout.readline, ""):
                 if len(line) > _MAX_RPC_LINE_CHARS:
-                    self._lines.put("__NEXUSCODE_MCP_OVERSIZED_LINE__")
+                    self._lines.put("__EFFICIENTAGENT_MCP_OVERSIZED_LINE__")
                     break
                 self._lines.put(line)
         except (OSError, ValueError):
@@ -371,7 +371,7 @@ class MCPStdioClient:
                     raise MCPError(f"MCP request timed out: {method}") from None
                 if line is None:
                     raise MCPError(f"MCP server {self.config.name!r} exited")
-                if line == "__NEXUSCODE_MCP_OVERSIZED_LINE__":
+                if line == "__EFFICIENTAGENT_MCP_OVERSIZED_LINE__":
                     self.close()
                     raise MCPError("MCP server sent an oversized JSON-RPC line")
                 try:
@@ -687,7 +687,7 @@ class MCPHttpClient(MCPStdioClient):
                     {
                         "protocolVersion": _MCP_HTTP_PROTOCOL_VERSION,
                         "capabilities": {},
-                        "clientInfo": {"name": "NexusCode", "version": "0.1.0"},
+                        "clientInfo": {"name": "EfficientAgent", "version": "0.1.0"},
                     },
                 )
                 if not isinstance(result, dict):

@@ -28,7 +28,30 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(config.provider.model, "nim-test")
                 self.assertEqual(config.provider.api_key(), "do-not-store")
                 self.assertEqual(config.agent.max_model_calls, 10)
+                self.assertEqual(config.config_path, config_dir / "config.toml")
                 self.assertFalse(hasattr(config.provider, "api_key_value"))
+
+    def test_prefers_efficientagent_config_and_uses_canonical_api_key_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current_dir = root / ".efficientagent"
+            legacy_dir = root / ".nexuscode"
+            current_dir.mkdir()
+            legacy_dir.mkdir()
+            (current_dir / "config.toml").write_text(
+                '[provider]\nmodel = "current-model"\n', encoding="utf-8"
+            )
+            (legacy_dir / "config.toml").write_text(
+                '[provider]\nmodel = "legacy-model"\n', encoding="utf-8"
+            )
+            config = load_config(root)
+            self.assertEqual(config.provider.model, "current-model")
+            self.assertEqual(config.provider.api_key_env, "EFFICIENTAGENT_API_KEY")
+            self.assertEqual(config.config_path, current_dir / "config.toml")
+            with patch.dict(
+                os.environ, {"NEXUSCODE_API_KEY": "legacy-secret"}, clear=True
+            ):
+                self.assertEqual(config.provider.api_key(), "legacy-secret")
 
     def test_loads_mcp_argv_and_environment_variable_references(self):
         with tempfile.TemporaryDirectory() as temp:

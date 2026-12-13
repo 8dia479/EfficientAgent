@@ -11,12 +11,13 @@ Covered by the standard-library test suite:
 - Provider-neutral agent runtime and OpenAI-compatible HTTP provider (usable with compatible NVIDIA NIM endpoints when the selected model supports tool calling).
 - Multi-step runs, batched tool calls, conservative model-call budgets, in-flight request deduplication, and approximate plus provider-reported token usage.
 - SQLite session checkpoints/resume and conservative recovery for interrupted side-effecting tools.
-- Workspace-confined file listing/reading/text search and approval-gated atomic writes; argv-based, approval-gated command execution with timeout and bounded output.
+- Workspace-confined file listing, bounded text/name search, and file read/write/edit/unified-patch/delete/move/directory tools. Mutations require approval; replacements use SHA-256 preconditions, an atomic file update, and a private bounded before-image journal with conflict-checked rollback. `read_file` reports a SHA-256 when the complete file fits its configured limit. The default file and rollback snapshot limit is 1 MB. Directories must be created explicitly before writing inside them.
+- Approval-gated argv command execution with timeout and bounded output.
 - Selective `SKILL.md` discovery/loading and root-level `AGENTS.md` / `CLAUDE.md` guidance.
 - MCP stdio and synchronous HTTP POST JSON/SSE responses, session headers, tool discovery, resource/prompt queries, and approval checks.
 - A CLI backed by the shared runtime.
 
-Not yet implemented: full filesystem/edit/patch tooling, web search/fetch, browser automation, interactive question/PTY workflows, hooks, MCP long-lived GET/reconnect, autonomous task plans, subagents, full provider matrix/cost accounting, authenticated Web/API/Desktop clients, and OS-level sandboxing. See [docs/MISSION_PLAN.md](docs/MISSION_PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
+Not yet implemented: web search/fetch, browser automation, interactive question/PTY workflows, hooks, MCP long-lived GET/reconnect, autonomous task plans, subagents, the full provider matrix/cost accounting, authenticated Web/API/Desktop clients, and OS-level sandboxing. The file-tool checks are defense-in-depth, not an OS sandbox or a guarantee against a hostile concurrent process replacing parent directories. See [docs/MISSION_PLAN.md](docs/MISSION_PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Install and test
 

@@ -136,6 +136,11 @@ class MCPTests(unittest.TestCase):
                 name for name in first_names if name.endswith("__reverse")
             )
             self.assertFalse(engine.definition(reverse_name).read_only)
+            approvals_before_invalid = approvals.count("mcp_tool_call")
+            invalid = engine.execute_one(ToolCall("mcp-invalid", echo_name, {}))
+            self.assertTrue(invalid.is_error)
+            self.assertIn("missing required property", invalid.content)
+            self.assertEqual(approvals.count("mcp_tool_call"), approvals_before_invalid)
             result = engine.execute_one(
                 ToolCall("mcp-call", echo_name, {"text": "hello"})
             )

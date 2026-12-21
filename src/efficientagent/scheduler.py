@@ -8,6 +8,7 @@ import math
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,8 @@ from .providers.base import LLMProvider
 class _InFlight:
     future: Future[ModelResponse]
     task_ids: set[str] = field(default_factory=set)
+    submitted: bool = False
+    submission_callbacks: list[Callable[[], None]] = field(default_factory=list)
 
 
 @dataclass
@@ -163,6 +166,10 @@ class ModelScheduler:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def request_fingerprint(self, request: ModelRequest) -> str:
+        """Return the digest used for exact in-flight request coalescing."""
+        return self._key(self._provider_key(self.provider), request)
+
     def _lane_for(self, key: str) -> _ProviderLane:
         lane = self._lanes.get(key)
         if lane is None:
@@ -206,16 +213,29 @@ class ModelScheduler:
             )
         self._task_calls[task_id] = task_calls + 1
 
-    def complete(self, task_id: str, request: ModelRequest) -> ModelResponse:
+    def complete(
+        self,
+        task_id: str,
+        request: ModelRequest,
+        *,
+        on_submitted: Callable[[], None] | None = None,
+    ) -> ModelResponse:
+        """Complete one generation; call ``on_submitted`` before provider I/O."""
         provider_key = self._provider_key(self.provider)
         key = self._key(provider_key, request)
         leader = False
+        callback_now = False
         with self._condition:
             shared = self._inflight.get(key)
             if shared is not None:
                 if task_id not in shared.task_ids:
                     self._reserve_task_call(task_id)
                     shared.task_ids.add(task_id)
+                if on_submitted is not None:
+                    if shared.submitted:
+                        callback_now = True
+                    else:
+                        shared.submission_callbacks.append(on_submitted)
             else:
                 lane = self._lane_for(provider_key)
                 now = time.monotonic()
@@ -234,12 +254,16 @@ class ModelScheduler:
                 self._reserve_task_call(task_id)
                 future: Future[ModelResponse] = Future()
                 shared = _InFlight(future=future, task_ids={task_id})
+                if on_submitted is not None:
+                    shared.submission_callbacks.append(on_submitted)
                 self._inflight[key] = shared
                 lane.pending += 1
                 self._total_calls += 1
                 leader = True
 
         if not leader:
+            if callback_now and on_submitted is not None:
+                on_submitted()
             return shared.future.result(timeout=self.queue_timeout_seconds + 600)
 
         lane = self._lane_for(provider_key)
@@ -257,6 +281,12 @@ class ModelScheduler:
                 self._observe_retry(lane, status_code, retry_after_seconds)
 
             try:
+                with self._condition:
+                    shared.submitted = True
+                    submission_callbacks = tuple(shared.submission_callbacks)
+                    shared.submission_callbacks.clear()
+                for callback in submission_callbacks:
+                    callback()
                 complete_with_observer = getattr(
                     self.provider, "complete_with_observer", None
                 )

@@ -23,13 +23,18 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from .errors import ToolExecutionError
-from .web import SafeHttpClient, is_safe_public_url_syntax
+from .errors import PermissionDenied, ToolExecutionError
+from .web import (
+    SafeHttpClient,
+    is_safe_public_url_syntax,
+    redact_url_for_display,
+    sensitive_query_parameters,
+)
 
 _MAX_CDP_HTTP_BYTES = 2_000_000
 _MAX_CDP_MESSAGE_BYTES = 2_000_000
@@ -39,6 +44,32 @@ _MAX_SELECTOR_CHARS = 512
 _MAX_TEXT_CHARS = 20_000
 _MAX_LINKS = 200
 _MAX_SCREENSHOT_BYTES = 9_000
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_STATE_CHANGING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ALLOWED_HTTP_METHODS = _SAFE_HTTP_METHODS | _STATE_CHANGING_HTTP_METHODS
+_MAX_ELEMENT_HANDLES = 128
+_ELEMENT_HANDLE_TTL_SECONDS = 60.0
+_POPUP_BLOCKER_SCRIPT = """(()=>{
+  const targetName = element => (element.getAttribute('formtarget') ||
+    element.getAttribute('target') || (element.form && element.form.getAttribute('target')) || '').trim().toLowerCase();
+  const allowed = new Set(['', '_self', '_parent', '_top']);
+  const block = event => {
+    const element = event.target instanceof Element
+      ? event.target.closest('a,area,form,button,input') : null;
+    const form = event.target instanceof HTMLFormElement ? event.target : null;
+    const name = element ? targetName(element) : (form ? targetName(form) : '');
+    if (!allowed.has(name)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  window.addEventListener('click', block, true);
+  window.addEventListener('auxclick', block, true);
+  window.addEventListener('submit', block, true);
+  try { Object.defineProperty(window, 'open', {
+    value: () => null, configurable: false, writable: false
+  }); } catch (_) {}
+})()"""
 _SENSITIVE_ACTION_RE = re.compile(
     r"(?:pay(?:ment)?|checkout|purchase|buy|order|transfer|send|submit|post|"
     r"delete|remove|cancel|save|publish|upload|download|login|log.?in|log.?out|"
@@ -48,8 +79,26 @@ _SENSITIVE_ACTION_RE = re.compile(
 )
 
 
+def _url_requires_sensitive_approval(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except (ValueError, UnicodeError):
+        return True
+    target = f"{parsed.path}?{parsed.query}"
+    for _ in range(5):
+        decoded = urllib.parse.unquote(target)
+        if decoded == target:
+            break
+        target = decoded
+    return bool(sensitive_query_parameters(url) or _SENSITIVE_ACTION_RE.search(target))
+
+
 class BrowserBackendError(ToolExecutionError):
     """A browser connection or operation failed safely."""
+
+
+class BrowserElementChanged(BrowserBackendError):
+    """The approved DOM target no longer matches the inspected element."""
 
 
 @dataclass(frozen=True)
@@ -72,6 +121,7 @@ class BrowserElement:
     is_download: bool
     new_window: bool
     disabled: bool
+    identity_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,6 +143,26 @@ class BrowserBackend(Protocol):
 
     def click(
         self, session_id: str, selector: str, timeout_seconds: float = 15.0
+    ) -> BrowserPage: ...
+
+    def click_if_unchanged(
+        self,
+        session_id: str,
+        selector: str,
+        expected: BrowserElement,
+        timeout_seconds: float = 15.0,
+    ) -> BrowserPage: ...
+
+    def authorize_request_once(
+        self, session_id: str, method: str, url: str
+    ) -> None: ...
+
+    def revoke_request_once(self, session_id: str, method: str, url: str) -> None: ...
+
+    def open_approved(self, url: str, timeout_seconds: float = 15.0) -> BrowserPage: ...
+
+    def navigate_approved(
+        self, session_id: str, url: str, timeout_seconds: float = 15.0
     ) -> BrowserPage: ...
 
     def type_text(self, session_id: str, selector: str, text: str) -> BrowserPage: ...
@@ -371,10 +441,20 @@ class _CDPSession:
     lock: threading.RLock = None  # type: ignore[assignment]
     closed: bool = False
     pending_responses: dict[int, dict[str, Any]] = field(default_factory=dict)
+    approved_requests: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.lock is None:
             self.lock = threading.RLock()
+
+
+@dataclass(frozen=True)
+class _ElementHandle:
+    session_id: str
+    selector: str
+    object_id: str
+    expected: BrowserElement
+    expires_at: float
 
 
 class CDPBrowserBackend:
@@ -386,6 +466,7 @@ class CDPBrowserBackend:
         *,
         state_path: Path | str | None = None,
         operation_timeout_seconds: float = 15.0,
+        request_approval: Callable[[str, Mapping[str, Any]], Any] | None = None,
     ) -> None:
         self.endpoint = self._validate_endpoint(endpoint)
         if not 0.1 <= operation_timeout_seconds <= 60:
@@ -399,6 +480,8 @@ class CDPBrowserBackend:
         self._lock = threading.RLock()
         self._sessions: dict[str, _CDPSession] = {}
         self._allowed_targets = self._load_allowed_targets()
+        self._request_approval = request_approval
+        self._element_handles: dict[str, _ElementHandle] = {}
 
     @staticmethod
     def _validate_endpoint(endpoint: str) -> str:
@@ -594,6 +677,10 @@ class CDPBrowserBackend:
     def _connect_target(
         self, target_id: str, websocket_url: str, session_id: str
     ) -> _CDPSession:
+        with self._lock:
+            for token, handle in tuple(self._element_handles.items()):
+                if handle.session_id == session_id:
+                    self._element_handles.pop(token, None)
         websocket = _WebSocket.connect(self._websocket_url(websocket_url))
         session = _CDPSession(session_id, target_id, websocket)
         try:
@@ -605,6 +692,13 @@ class CDPBrowserBackend:
                 {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
                 timeout_seconds=5,
             )
+            self._command(
+                session,
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": _POPUP_BLOCKER_SCRIPT},
+                timeout_seconds=5,
+            )
+            self._eval(session, _POPUP_BLOCKER_SCRIPT, timeout_seconds=5)
         except BaseException:
             websocket.close()
             raise
@@ -687,52 +781,188 @@ class CDPBrowserBackend:
                 return result
             raise BrowserBackendError("CDP event backlog exceeded its limit")
 
-    def _network_request_is_public(self, url: str) -> bool:
+    def set_request_approval_callback(
+        self, callback: Callable[[str, Mapping[str, Any]], Any] | None
+    ) -> None:
+        """Attach the host's approval gate for browser-originated requests."""
+        self._request_approval = callback
+
+    def _normalized_public_url(self, url: str) -> str | None:
         if not isinstance(url, str) or not url or len(url) > 4096:
-            return False
+            return None
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url) or "\\" in url:
-            return False
+            return None
         try:
             parsed = urllib.parse.urlsplit(url)
-            if parsed.scheme.lower() in {"data", "blob", "about"}:
-                return True
+            if parsed.scheme.lower() == "about" and url.lower() == "about:blank":
+                return url
             if parsed.scheme.lower() not in {"http", "https"}:
-                return False
-            if (
-                parsed.username is not None
-                or parsed.password is not None
-                or not parsed.hostname
-            ):
-                return False
-            no_query = urllib.parse.urlunsplit(
-                (parsed.scheme, parsed.netloc, parsed.path, "", "")
+                return None
+            if parsed.username is not None or parsed.password is not None:
+                return None
+            normalized = self._network_policy.validate_url(
+                url, allow_sensitive_query=True
             )
-            normalized = self._network_policy.validate_url(no_query)
             checked = urllib.parse.urlsplit(normalized)
             self._network_policy._resolve_public_addresses(
                 checked.hostname or "",
                 checked.port or (443 if checked.scheme == "https" else 80),
             )
-            return True
+            return normalized
         except (ToolExecutionError, ValueError, UnicodeError):
+            return None
+
+    def _network_request_is_public(self, url: str) -> bool:
+        return self._normalized_public_url(url) is not None
+
+    @staticmethod
+    def _request_key(method: str, url: str) -> str:
+        canonical = json.dumps(
+            [method.upper(), url], separators=(",", ":"), ensure_ascii=True
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def authorize_request_once(self, session_id: str, method: str, url: str) -> None:
+        """Grant one exact method/URL request after a higher-level action approval."""
+        normalized_method = method.upper() if isinstance(method, str) else ""
+        if normalized_method not in _ALLOWED_HTTP_METHODS:
+            raise BrowserBackendError("browser request method is not allowed")
+        normalized_url = self._normalized_public_url(url)
+        if normalized_url is None:
+            raise BrowserBackendError("browser request destination is unsafe")
+        session = self._session(session_id)
+        key = self._request_key(normalized_method, normalized_url)
+        with session.lock:
+            now = time.monotonic()
+            session.approved_requests = {
+                item: expires
+                for item, expires in session.approved_requests.items()
+                if expires > now
+            }
+            if len(session.approved_requests) >= 16:
+                oldest = min(
+                    session.approved_requests, key=session.approved_requests.get
+                )
+                session.approved_requests.pop(oldest, None)
+            session.approved_requests[key] = now + 30.0
+
+    def revoke_request_once(self, session_id: str, method: str, url: str) -> None:
+        """Withdraw an unused exact-request grant after an action does not execute."""
+        normalized = method.upper() if isinstance(method, str) else ""
+        normalized_url = self._normalized_public_url(url)
+        if normalized not in _ALLOWED_HTTP_METHODS or normalized_url is None:
+            return
+        session = self._session(session_id)
+        key = self._request_key(normalized, normalized_url)
+        with session.lock:
+            session.approved_requests.pop(key, None)
+
+    def _consume_request_grant(
+        self, session: _CDPSession, method: str, url: str
+    ) -> bool:
+        normalized = self._normalized_public_url(url)
+        if normalized is None:
             return False
+        key = self._request_key(method, normalized)
+        with session.lock:
+            expires = session.approved_requests.pop(key, None)
+            return expires is not None and expires > time.monotonic()
 
     def _handle_fetch_event(
         self, session: _CDPSession, message: Mapping[str, Any]
     ) -> None:
         params = message.get("params")
-        request_id = params.get("requestId") if isinstance(params, dict) else None
-        request = params.get("request") if isinstance(params, dict) else None
-        url = request.get("url") if isinstance(request, dict) else None
-        if not isinstance(request_id, str) or not request_id:
+        params = params if isinstance(params, Mapping) else {}
+        request_id = params.get("requestId")
+        request = params.get("request")
+        request = request if isinstance(request, Mapping) else {}
+        url = request.get("url")
+        request_method = request.get("method")
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
+            session.closed = True
+            session.websocket.close()
             raise BrowserBackendError("CDP network interception event is malformed")
-        if isinstance(url, str) and self._network_request_is_public(url):
-            method = "Fetch.continueRequest"
-            request_params: dict[str, Any] = {"requestId": request_id}
+
+        method = (
+            request_method.upper()
+            if isinstance(request_method, str) and len(request_method) <= 32
+            else ""
+        )
+        normalized_url = (
+            self._normalized_public_url(url) if isinstance(url, str) else None
+        )
+        allowed = normalized_url is not None and method in _ALLOWED_HTTP_METHODS
+        sensitive_names = (
+            sensitive_query_parameters(url) if isinstance(url, str) else ()
+        )
+        sensitive_workflow = isinstance(url, str) and _url_requires_sensitive_approval(
+            url
+        )
+        needs_approval = (
+            method in _STATE_CHANGING_HTTP_METHODS
+            or bool(sensitive_names)
+            or sensitive_workflow
+        )
+        denial: Exception | None = None
+        approved = allowed and not needs_approval
+        if not allowed:
+            denial = BrowserBackendError(
+                "browser request was blocked by the method or destination policy"
+            )
+        elif needs_approval:
+            approved = self._consume_request_grant(session, method, url or "")
+            if not approved:
+                details = {
+                    "session_id": session.session_id,
+                    "method": method,
+                    "url": redact_url_for_display(url or ""),
+                    "sensitive_query_parameters": list(sensitive_names),
+                    "redirect": bool(
+                        params.get("redirectedRequestId")
+                        or params.get("responseStatusCode")
+                    ),
+                    "resource_type": str(params.get("resourceType", "unknown"))[:40]
+                    if isinstance(params.get("resourceType", "unknown"), str)
+                    else "unknown",
+                    "scope": "approve this exact request once; each redirect is checked separately",
+                }
+                if self._request_approval is None:
+                    denial = PermissionDenied(
+                        "Permission denied: browser_http_request requires explicit approval"
+                    )
+                else:
+                    try:
+                        result = self._request_approval("browser_http_request", details)
+                        approved = result is not False
+                        if not approved:
+                            denial = PermissionDenied(
+                                "Permission denied by user: browser_http_request"
+                            )
+                    except PermissionDenied as exc:
+                        denial = exc
+                    except Exception:  # noqa: BLE001 - approval failures must deny paused requests.
+                        denial = PermissionDenied(
+                            "Permission denied: browser_http_request approval failed"
+                        )
+        if not approved:
+            method_name = "Fetch.failRequest"
+            request_params: dict[str, Any] = {
+                "requestId": request_id,
+                "errorReason": "BlockedByClient",
+            }
         else:
-            method = "Fetch.failRequest"
-            request_params = {"requestId": request_id, "errorReason": "BlockedByClient"}
-        self._command(session, method, request_params, timeout_seconds=5)
+            method_name = "Fetch.continueRequest"
+            request_params = {"requestId": request_id}
+        try:
+            self._command(session, method_name, request_params, timeout_seconds=5)
+        except Exception as exc:
+            session.closed = True
+            session.websocket.close()
+            if denial is not None:
+                raise denial from exc
+            raise
+        if denial is not None:
+            raise denial
 
     def _eval(
         self,
@@ -756,6 +986,99 @@ class CDPBrowserBackend:
         if not isinstance(remote, dict) or "exceptionDetails" in result:
             raise BrowserBackendError("browser page evaluation failed")
         return remote.get("value")
+
+    def _eval_remote_object(self, session: _CDPSession, expression: str) -> str | None:
+        result = self._command(
+            session,
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": False,
+                "awaitPromise": False,
+                "userGesture": False,
+            },
+        )
+        remote = result.get("result")
+        if not isinstance(remote, Mapping) or "exceptionDetails" in result:
+            raise BrowserBackendError("browser element evaluation failed")
+        if remote.get("subtype") == "null":
+            return None
+        object_id = remote.get("objectId")
+        if not isinstance(object_id, str) or not object_id:
+            raise BrowserBackendError("browser did not return an element identity")
+        return object_id
+
+    def _call_function_value(
+        self,
+        session: _CDPSession,
+        object_id: str,
+        function_declaration: str,
+        *,
+        arguments: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        result = self._command(
+            session,
+            "Runtime.callFunctionOn",
+            {
+                "objectId": object_id,
+                "functionDeclaration": function_declaration,
+                "arguments": arguments or [],
+                "returnByValue": True,
+                "awaitPromise": False,
+                "userGesture": True,
+            },
+        )
+        remote = result.get("result")
+        if not isinstance(remote, Mapping) or "exceptionDetails" in result:
+            raise BrowserBackendError("browser element operation failed")
+        return remote.get("value")
+
+    def _release_remote_object(self, session_id: str, object_id: str) -> None:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None or session.closed:
+            return
+        try:
+            self._command(
+                session,
+                "Runtime.releaseObject",
+                {"objectId": object_id},
+                timeout_seconds=2,
+            )
+        except (BrowserBackendError, PermissionDenied, OSError, TimeoutError):
+            return
+
+    def _store_element_handle(
+        self,
+        session: _CDPSession,
+        selector: str,
+        object_id: str,
+        element: BrowserElement,
+    ) -> str:
+        token = uuid.uuid4().hex
+        handle = _ElementHandle(
+            session.session_id,
+            selector,
+            object_id,
+            replace(element, identity_token=token),
+            time.monotonic() + _ELEMENT_HANDLE_TTL_SECONDS,
+        )
+        now = time.monotonic()
+        stale: list[_ElementHandle] = []
+        with self._lock:
+            for key, item in tuple(self._element_handles.items()):
+                if item.expires_at <= now:
+                    stale.append(self._element_handles.pop(key))
+            if len(self._element_handles) >= _MAX_ELEMENT_HANDLES:
+                oldest_key = min(
+                    self._element_handles,
+                    key=lambda item: self._element_handles[item].expires_at,
+                )
+                stale.append(self._element_handles.pop(oldest_key))
+            self._element_handles[token] = handle
+        for item in stale:
+            self._release_remote_object(item.session_id, item.object_id)
+        return token
 
     def _session(self, session_id: str) -> _CDPSession:
         if not isinstance(session_id, str) or not re.fullmatch(
@@ -800,38 +1123,8 @@ class CDPBrowserBackend:
 
     @staticmethod
     def _display_url(value: str) -> str:
-        """Remove URL credentials, fragments, and credential-like query values."""
-        try:
-            parsed = urllib.parse.urlsplit(value)
-            host = parsed.hostname or ""
-            if not host or parsed.scheme not in {"http", "https"}:
-                return "about:blank"
-            host_display = f"[{host}]" if ":" in host else host
-            port = parsed.port
-            default_port = 443 if parsed.scheme == "https" else 80
-            authority = (
-                host_display
-                if port is None or port == default_port
-                else f"{host_display}:{port}"
-            )
-            fields = urllib.parse.parse_qsl(
-                parsed.query, keep_blank_values=True, max_num_fields=100
-            )
-            safe_fields: list[tuple[str, str]] = []
-            for name, item in fields:
-                normalized = re.sub(r"[^a-z0-9]", "", name.lower())
-                if re.search(
-                    r"(?:accesskey|accesstoken|apikey|auth|authorization|code|credential|password|passwd|secret|sessionid|signature|token|jwt)",
-                    normalized,
-                ):
-                    item = "[redacted]"
-                safe_fields.append((name, item))
-            query = urllib.parse.urlencode(safe_fields, doseq=True)
-            return urllib.parse.urlunsplit(
-                (parsed.scheme, authority, parsed.path, query, "")
-            )[:4096]
-        except (ValueError, UnicodeError):
-            return "(URL unavailable)"
+        """Remove userinfo/fragments and redact sensitive query values."""
+        return redact_url_for_display(value)
 
     def _read_page(self, session: _CDPSession, _url: str | None = None) -> BrowserPage:
         value = self._eval(session, "window.location.href")
@@ -853,6 +1146,20 @@ class CDPBrowserBackend:
         )
 
     def open(self, url: str, timeout_seconds: float = 15.0) -> BrowserPage:
+        return self._open(url, timeout_seconds, approved_navigation=False)
+
+    def open_approved(self, url: str, timeout_seconds: float = 15.0) -> BrowserPage:
+        return self._open(url, timeout_seconds, approved_navigation=True)
+
+    def _open(
+        self, url: str, timeout_seconds: float, *, approved_navigation: bool
+    ) -> BrowserPage:
+        normalized_url = self._normalized_public_url(url)
+        if normalized_url is None or not normalized_url.startswith(
+            ("http://", "https://")
+        ):
+            raise BrowserBackendError("browser navigation destination is unsafe")
+        url = normalized_url
         with self._lock:
             if len(self._allowed_targets) >= _MAX_BROWSER_SESSIONS:
                 raise BrowserBackendError("browser session limit reached")
@@ -871,11 +1178,19 @@ class CDPBrowserBackend:
         with self._lock:
             self._allowed_targets[session_id] = target_id
             self._persist_allowed_targets()
+        if approved_navigation:
+            self.authorize_request_once(session_id, "GET", url)
         return self.navigate(session_id, url, timeout_seconds)
 
     def navigate(
         self, session_id: str, url: str, timeout_seconds: float = 15.0
     ) -> BrowserPage:
+        normalized_url = self._normalized_public_url(url)
+        if normalized_url is None or not normalized_url.startswith(
+            ("http://", "https://")
+        ):
+            raise BrowserBackendError("browser navigation destination is unsafe")
+        url = normalized_url
         session = self._session(session_id)
         result = self._command(
             session,
@@ -887,6 +1202,12 @@ class CDPBrowserBackend:
             raise BrowserBackendError("browser navigation was rejected")
         self._wait_ready(session, timeout_seconds)
         return self._read_page(session, url)
+
+    def navigate_approved(
+        self, session_id: str, url: str, timeout_seconds: float = 15.0
+    ) -> BrowserPage:
+        self.authorize_request_once(session_id, "GET", url)
+        return self.navigate(session_id, url, timeout_seconds)
 
     def _selector(self, selector: str) -> str:
         if (
@@ -908,54 +1229,172 @@ class CDPBrowserBackend:
         encoded = self._selector_json(selector)
         expression = (
             "(()=>{const e=document.querySelector(" + encoded + ");if(!e)return null;"
-            "const f=e.form||e.closest('form');const t=(e.innerText||e.textContent||'').trim();"
-            "return {tag:(e.tagName||'').toLowerCase(),role:e.getAttribute('role')||'',"
-            "inputType:(e.getAttribute('type')||'').toLowerCase(),text:t.slice(0,160),"
-            "href:e.href||'',formAction:f?f.action:'',formMethod:f?(f.method||'get').toLowerCase():'',"
-            "isSubmit:((e.tagName==='BUTTON'&&(e.type==='submit'||!!f))||"
-            "(e.tagName==='INPUT'&&['submit','image'].includes((e.type||'').toLowerCase()))),"
-            "isDownload:e.hasAttribute('download'),newWindow:e.target==='_blank',"
-            "disabled:!!e.disabled};})()"
+            "const f=e.form||e.closest('form');"
+            "const attr=(n,m=512)=>{const v=e.getAttribute(n);return v===null?null:String(v).slice(0,m);};"
+            "const tag=(e.tagName||'').toLowerCase();"
+            "const text=String(e.innerText||e.textContent||'').trim().slice(0,160);"
+            "const isSubmit=((tag==='button'&&e.type==='submit')||"
+            "(tag==='input'&&['submit','image'].includes((e.type||'').toLowerCase())));"
+            "const formAction=e.hasAttribute('formaction')?e.formAction:(f?f.action:'');"
+            "const formMethod=e.hasAttribute('formmethod')?e.formMethod:(f?(f.method||'get'):'');"
+            "const target=attr('formtarget')||attr('target')||(f?(f.getAttribute('target')||''):'');"
+            "const snapshot={tag:tag,role:attr('role')||'',"
+            "inputType:(attr('type')||'').toLowerCase(),text:text,"
+            "href:(typeof e.href==='string'?e.href.slice(0,4096):''),"
+            "formAction:String(formAction||'').slice(0,4096),"
+            "formMethod:String(formMethod||'').toLowerCase().slice(0,16),"
+            "isSubmit:isSubmit,isDownload:e.hasAttribute('download'),"
+            "newWindow:!!target&&!['_self','_parent','_top'].includes(String(target).toLowerCase()),"
+            "disabled:!!e.disabled||attr('aria-disabled')==='true'};"
+            "const attrs=['id','name','type','value','role','aria-label','aria-disabled','href','target',"
+            "'download','formaction','formmethod','formtarget','formenctype','formnovalidate']"
+            ".map(n=>[n,attr(n,n==='href'||n==='formaction'||n==='value'?4096:512)]);"
+            "const formAttrs=f?['id','name','action','method','target','enctype']"
+            ".map(n=>[n,String(f.getAttribute(n)||'').slice(0,4096)]):null;"
+            "const controlCount=f?f.elements.length:0;"
+            "const controls=f?Array.from(f.elements).slice(0,129).map(c=>["
+            "String(c.tagName||'').toLowerCase(),String(c.getAttribute('name')||'').slice(0,512),"
+            "String(c.type||'').toLowerCase(),"
+            "String(c.type||'').toLowerCase()==='file'?String(c.files?c.files.length:0):"
+            "String(c.value??'').slice(0,4096),!!c.checked,"
+            "typeof c.selectedIndex==='number'?c.selectedIndex:-1,!!c.disabled]):null;"
+            "return {__efficientAgentElement:e,__efficientAgentForm:f,"
+            "__efficientAgentSnapshot:snapshot,"
+            "__efficientAgentIdentity:{element:attrs,form:formAttrs,"
+            "formControlCount:controlCount,formControls:controls}};})()"
         )
-        value = self._eval(session, expression)
-        if not isinstance(value, dict):
+        object_id = self._eval_remote_object(session, expression)
+        if object_id is None:
             raise BrowserBackendError(
                 "browser element was not found or could not be inspected"
             )
-        return BrowserElement(
-            tag=str(value.get("tag", ""))[:32],
-            role=str(value.get("role", ""))[:64],
-            input_type=str(value.get("inputType", ""))[:32],
-            text=str(value.get("text", ""))[:160],
-            href=str(value.get("href", ""))[:4096],
-            form_action=str(value.get("formAction", ""))[:4096],
-            form_method=str(value.get("formMethod", ""))[:16],
-            is_submit=bool(value.get("isSubmit")),
-            is_download=bool(value.get("isDownload")),
-            new_window=bool(value.get("newWindow")),
-            disabled=bool(value.get("disabled")),
-        )
+        try:
+            payload = self._call_function_value(
+                session,
+                object_id,
+                "function(){return {snapshot:this.__efficientAgentSnapshot,"
+                "formControlCount:this.__efficientAgentIdentity.formControlCount};}",
+            )
+            if not isinstance(payload, Mapping):
+                raise BrowserBackendError("browser element identity is malformed")
+            value = payload.get("snapshot")
+            control_count = payload.get("formControlCount")
+            if not isinstance(value, Mapping) or not isinstance(control_count, int):
+                raise BrowserBackendError("browser element identity is malformed")
+            if control_count > 128:
+                raise BrowserBackendError(
+                    "form has too many controls for safe click revalidation"
+                )
+            element = BrowserElement(
+                tag=str(value.get("tag", ""))[:32],
+                role=str(value.get("role", ""))[:64],
+                input_type=str(value.get("inputType", ""))[:32],
+                text=str(value.get("text", ""))[:160],
+                href=str(value.get("href", ""))[:4096],
+                form_action=str(value.get("formAction", ""))[:4096],
+                form_method=str(value.get("formMethod", ""))[:16],
+                is_submit=bool(value.get("isSubmit")),
+                is_download=bool(value.get("isDownload")),
+                new_window=bool(value.get("newWindow")),
+                disabled=bool(value.get("disabled")),
+            )
+        except Exception:
+            self._release_remote_object(session_id, object_id)
+            raise
+        token = self._store_element_handle(session, selector, object_id, element)
+        return replace(element, identity_token=token)
 
     def click(
         self, session_id: str, selector: str, timeout_seconds: float = 15.0
     ) -> BrowserPage:
+        target = self.inspect_element(session_id, selector)
+        return self.click_if_unchanged(session_id, selector, target, timeout_seconds)
+
+    def click_if_unchanged(
+        self,
+        session_id: str,
+        selector: str,
+        expected: BrowserElement,
+        timeout_seconds: float = 15.0,
+    ) -> BrowserPage:
         session = self._session(session_id)
         selector = self._selector(selector)
-        encoded = self._selector_json(selector)
-        expression = (
-            "(()=>{const e=document.querySelector("
-            + encoded
-            + ");if(!e)throw Error('missing');"
-            "if(e.disabled||e.getAttribute('aria-disabled')==='true')throw Error('disabled');"
-            "e.scrollIntoView({block:'center',inline:'center'});e.click();return true;})()"
+        token = expected.identity_token if isinstance(expected, BrowserElement) else ""
+        with self._lock:
+            handle = self._element_handles.pop(token, None) if token else None
+        if handle is None:
+            raise BrowserElementChanged(
+                "approved browser element identity is missing or already used"
+            )
+        if (
+            handle.session_id != session_id
+            or handle.selector != selector
+            or handle.expected != expected
+            or handle.expires_at <= time.monotonic()
+        ):
+            self._release_remote_object(handle.session_id, handle.object_id)
+            raise BrowserElementChanged(
+                "approved browser element identity expired or no longer matches"
+            )
+        function = (
+            "function(selector){"
+            "const e=this.__efficientAgentElement;"
+            "const f=e&&(e.form||e.closest('form'));"
+            "if(!e||!e.isConnected||document.querySelector(selector)!==e||"
+            "f!==this.__efficientAgentForm)return false;"
+            "const attr=(n,m=512)=>{const v=e.getAttribute(n);return v===null?null:String(v).slice(0,m);};"
+            "const tag=(e.tagName||'').toLowerCase();"
+            "const text=String(e.innerText||e.textContent||'').trim().slice(0,160);"
+            "const isSubmit=((tag==='button'&&e.type==='submit')||"
+            "(tag==='input'&&['submit','image'].includes((e.type||'').toLowerCase())));"
+            "const formAction=e.hasAttribute('formaction')?e.formAction:(f?f.action:'');"
+            "const formMethod=e.hasAttribute('formmethod')?e.formMethod:(f?(f.method||'get'):'');"
+            "const target=attr('formtarget')||attr('target')||(f?(f.getAttribute('target')||''):'');"
+            "const snapshot={tag:tag,role:attr('role')||'',"
+            "inputType:(attr('type')||'').toLowerCase(),text:text,"
+            "href:(typeof e.href==='string'?e.href.slice(0,4096):''),"
+            "formAction:String(formAction||'').slice(0,4096),"
+            "formMethod:String(formMethod||'').toLowerCase().slice(0,16),"
+            "isSubmit:isSubmit,isDownload:e.hasAttribute('download'),"
+            "newWindow:!!target&&!['_self','_parent','_top'].includes(String(target).toLowerCase()),"
+            "disabled:!!e.disabled||attr('aria-disabled')==='true'};"
+            "const attrs=['id','name','type','value','role','aria-label','aria-disabled','href','target',"
+            "'download','formaction','formmethod','formtarget','formenctype','formnovalidate']"
+            ".map(n=>[n,attr(n,n==='href'||n==='formaction'||n==='value'?4096:512)]);"
+            "const formAttrs=f?['id','name','action','method','target','enctype']"
+            ".map(n=>[n,String(f.getAttribute(n)||'').slice(0,4096)]):null;"
+            "const controlCount=f?f.elements.length:0;"
+            "const controls=f?Array.from(f.elements).slice(0,129).map(c=>["
+            "String(c.tagName||'').toLowerCase(),String(c.getAttribute('name')||'').slice(0,512),"
+            "String(c.type||'').toLowerCase(),"
+            "String(c.type||'').toLowerCase()==='file'?String(c.files?c.files.length:0):"
+            "String(c.value??'').slice(0,4096),!!c.checked,"
+            "typeof c.selectedIndex==='number'?c.selectedIndex:-1,!!c.disabled]):null;"
+            "const identity={element:attrs,form:formAttrs,"
+            "formControlCount:controlCount,formControls:controls};"
+            "if(controlCount>128||JSON.stringify(snapshot)!==JSON.stringify(this.__efficientAgentSnapshot)||"
+            "JSON.stringify(identity)!==JSON.stringify(this.__efficientAgentIdentity)||"
+            "e.disabled||e.getAttribute('aria-disabled')==='true')return false;"
+            "e.click();return true;}"
         )
-        if self._eval(session, expression) is not True:
-            raise BrowserBackendError("browser click did not complete")
         try:
-            self._wait_ready(session, min(timeout_seconds, 5.0))
-        except BrowserBackendError:
-            pass
-        return self._read_page(session)
+            value = self._call_function_value(
+                session,
+                handle.object_id,
+                function,
+                arguments=[{"value": selector}],
+            )
+            if value is not True:
+                raise BrowserElementChanged(
+                    "approved browser element changed before execution"
+                )
+            try:
+                self._wait_ready(session, min(timeout_seconds, 5.0))
+            except BrowserBackendError:
+                pass
+            return self._read_page(session)
+        finally:
+            self._release_remote_object(session_id, handle.object_id)
 
     def type_text(self, session_id: str, selector: str, text: str) -> BrowserPage:
         session = self._session(session_id)
@@ -1169,6 +1608,7 @@ class CDPBrowserBackend:
         with self._lock:
             sessions = tuple(self._sessions.values())
             self._sessions.clear()
+            self._element_handles.clear()
         for session in sessions:
             session.closed = True
             session.websocket.close()
@@ -1189,9 +1629,13 @@ class BrowserAutomation:
         self.http_client = http_client
         self.approval = approval
         self.page_timeout_seconds = page_timeout_seconds
+        request_approval = getattr(approval, "require_approval", None)
+        set_callback = getattr(backend, "set_request_approval_callback", None)
+        if callable(request_approval) and callable(set_callback):
+            set_callback(request_approval)
 
     def _validate_url(self, url: str) -> str:
-        normalized = self.http_client.validate_url(url)
+        normalized = self.http_client.validate_url(url, allow_sensitive_query=True)
         parsed = urllib.parse.urlsplit(normalized)
         self.http_client._resolve_public_addresses(
             parsed.hostname or "",
@@ -1218,26 +1662,36 @@ class BrowserAutomation:
         )
 
     def _navigation_requires_approval(self, url: str) -> bool:
-        parsed = urllib.parse.urlsplit(url)
-        target = f"{parsed.path}?{parsed.query}"
-        for _ in range(4):
-            decoded = urllib.parse.unquote(target)
-            if decoded == target:
-                break
-            target = decoded
-        return bool(_SENSITIVE_ACTION_RE.search(target))
+        return _url_requires_sensitive_approval(url)
+
+    def _approved_open(self, url: str, *, approved: bool) -> BrowserPage:
+        if approved:
+            open_approved = getattr(self.backend, "open_approved", None)
+            if callable(open_approved):
+                return open_approved(url, self.page_timeout_seconds)
+        return self.backend.open(url, self.page_timeout_seconds)
+
+    def _approved_navigate(
+        self, session_id: str, url: str, *, approved: bool
+    ) -> BrowserPage:
+        if approved:
+            navigate_approved = getattr(self.backend, "navigate_approved", None)
+            if callable(navigate_approved):
+                return navigate_approved(session_id, url, self.page_timeout_seconds)
+        return self.backend.navigate(session_id, url, self.page_timeout_seconds)
 
     def open(self, url: str) -> str:
         safe_url = self._validate_url(url)
-        if self._navigation_requires_approval(safe_url):
+        needs_approval = self._navigation_requires_approval(safe_url)
+        if needs_approval:
             self.approval.require_approval(
                 "browser_navigate",
                 {
-                    "url": safe_url,
-                    "reason": "URL path may involve an account or state-changing workflow",
+                    "url": redact_url_for_display(safe_url),
+                    "reason": "URL path, query, or workflow may involve an account or state change",
                 },
             )
-        page = self.backend.open(safe_url, self.page_timeout_seconds)
+        page = self._approved_open(safe_url, approved=needs_approval)
         return json.dumps(
             {"trust_notice": self._trust_notice(), **self._page_payload(page)},
             ensure_ascii=False,
@@ -1246,16 +1700,17 @@ class BrowserAutomation:
 
     def navigate(self, session_id: str, url: str) -> str:
         safe_url = self._validate_url(url)
-        if self._navigation_requires_approval(safe_url):
+        needs_approval = self._navigation_requires_approval(safe_url)
+        if needs_approval:
             self.approval.require_approval(
                 "browser_navigate",
                 {
                     "session_id": session_id,
-                    "url": safe_url,
-                    "reason": "URL path may involve an account or state-changing workflow",
+                    "url": redact_url_for_display(safe_url),
+                    "reason": "URL path, query, or workflow may involve an account or state change",
                 },
             )
-        page = self.backend.navigate(session_id, safe_url, self.page_timeout_seconds)
+        page = self._approved_navigate(session_id, safe_url, approved=needs_approval)
         return json.dumps(
             {"trust_notice": self._trust_notice(), **self._page_payload(page)},
             ensure_ascii=False,
@@ -1264,16 +1719,33 @@ class BrowserAutomation:
 
     def click(self, session_id: str, selector: str) -> str:
         target = self.backend.inspect_element(session_id, selector)
-        href = target.href or target.form_action
-        action_text = f"{target.text} {href}"
+        if target.new_window:
+            raise BrowserBackendError(
+                "new-window clicks are blocked because their requests cannot be safely intercepted"
+            )
+        destination = target.href or target.form_action
+        request_destination = (
+            target.form_action
+            if target.is_submit
+            else target.href
+            if target.tag in {"a", "area"}
+            else ""
+        )
+        if destination:
+            self._validate_url(destination)
+        action_text = f"{target.text} {destination}"
+        destination_requires_approval = bool(
+            destination and _url_requires_sensitive_approval(destination)
+        )
         may_change_state = (
             target.is_submit
-            or target.form_method.lower() == "post"
+            or target.form_method.upper() in _STATE_CHANGING_HTTP_METHODS
             or target.is_download
-            or target.new_window
             or (target.tag not in {"a", "area"} and target.tag != "")
+            or destination_requires_approval
             or bool(_SENSITIVE_ACTION_RE.search(action_text))
         )
+        request_grant: tuple[str, str] | None = None
         if may_change_state:
             self.approval.require_approval(
                 "browser_click",
@@ -1282,12 +1754,45 @@ class BrowserAutomation:
                     "selector": selector,
                     "element": target.tag,
                     "label": target.text[:120],
-                    "destination": href[:512],
+                    "destination": redact_url_for_display(destination)
+                    if destination
+                    else "",
                     "form_method": target.form_method,
                     "state_change_possible": True,
                 },
             )
-        page = self.backend.click(session_id, selector, self.page_timeout_seconds)
+            authorize_once = getattr(self.backend, "authorize_request_once", None)
+            if callable(authorize_once) and request_destination:
+                method = target.form_method.upper() if target.is_submit else "GET"
+                if method in _STATE_CHANGING_HTTP_METHODS or (
+                    method == "GET"
+                    and _url_requires_sensitive_approval(request_destination)
+                ):
+                    authorize_once(session_id, method, request_destination)
+                    request_grant = (method, request_destination)
+
+        try:
+            click_if_unchanged = getattr(self.backend, "click_if_unchanged", None)
+            if callable(click_if_unchanged) and target.identity_token:
+                page = click_if_unchanged(
+                    session_id, selector, target, self.page_timeout_seconds
+                )
+            elif may_change_state:
+                raise BrowserBackendError(
+                    "approved click cannot run because this backend cannot revalidate the DOM target"
+                )
+            else:
+                page = self.backend.click(
+                    session_id, selector, self.page_timeout_seconds
+                )
+        except Exception:
+            revoke_once = getattr(self.backend, "revoke_request_once", None)
+            if request_grant is not None and callable(revoke_once):
+                try:
+                    revoke_once(session_id, *request_grant)
+                except (BrowserBackendError, PermissionDenied, OSError, TimeoutError):
+                    pass
+            raise
         return json.dumps(
             {"trust_notice": self._trust_notice(), **self._page_payload(page)},
             ensure_ascii=False,

@@ -91,6 +91,32 @@ class SessionStore:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (session_id, call_id)
             );
+            CREATE TABLE IF NOT EXISTS model_requests (
+                request_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL,
+                request_sha256 TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN (
+                    'pending', 'submitted', 'completed', 'failed',
+                    'interrupted', 'needs_review'
+                )),
+                base_message_count INTEGER NOT NULL,
+                call_count_submitted INTEGER,
+                call_count_after INTEGER,
+                usage_json TEXT,
+                response_json TEXT,
+                error_type TEXT,
+                error_message TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(session_id, sequence)
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_requests_session_sequence
+                ON model_requests(session_id, sequence DESC);
+            CREATE INDEX IF NOT EXISTS idx_model_requests_session_status
+                ON model_requests(session_id, status, sequence DESC);
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -275,6 +301,310 @@ class SessionStore:
                     call_id,
                 ),
             )
+
+    @staticmethod
+    def _model_request_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "request_id": row["request_id"],
+            "session_id": row["session_id"],
+            "sequence": row["sequence"],
+            "request_sha256": row["request_sha256"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "status": row["status"],
+            "base_message_count": row["base_message_count"],
+            "call_count_submitted": row["call_count_submitted"],
+            "call_count_after": row["call_count_after"],
+            "usage_after": json.loads(row["usage_json"])
+            if row["usage_json"] is not None
+            else None,
+            "response": json.loads(row["response_json"])
+            if row["response_json"] is not None
+            else None,
+            "error_type": row["error_type"],
+            "error_message": row["error_message"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def begin_model_request(
+        self,
+        *,
+        request_id: str,
+        session_id: str,
+        request_sha256: str,
+        provider: str,
+        model: str,
+        base_message_count: int,
+    ) -> dict[str, Any]:
+        """Durably journal a prepared request before it can reach a provider."""
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
+            raise ValueError("model request id must be a bounded non-empty string")
+        if (
+            not isinstance(request_sha256, str)
+            or len(request_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in request_sha256)
+        ):
+            raise ValueError("model request fingerprint must be a SHA-256 hex digest")
+        if not isinstance(provider, str) or not provider or len(provider) > 128:
+            raise ValueError("model provider name must be bounded")
+        if not isinstance(model, str) or len(model) > 256:
+            raise ValueError("model name must be bounded")
+        if (
+            not isinstance(base_message_count, int)
+            or isinstance(base_message_count, bool)
+            or not 0 <= base_message_count <= 1_000_000
+        ):
+            raise ValueError("base_message_count is outside the supported range")
+        now = time.time()
+        with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT * FROM model_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if existing is not None:
+                row = self._model_request_from_row(existing)
+                if (
+                    row["session_id"] != session_id
+                    or row["request_sha256"] != request_sha256
+                    or row["base_message_count"] != base_message_count
+                ):
+                    raise ValueError(
+                        "model request id was reused with different content"
+                    )
+                return row
+            active = self._connection.execute(
+                "SELECT request_id, status FROM model_requests "
+                "WHERE session_id=? AND status IN ('pending','submitted','interrupted','needs_review') "
+                "ORDER BY sequence DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if active is not None:
+                raise ValueError(
+                    "session already has an unresolved model request "
+                    f"({active['status']})"
+                )
+            sequence = self._connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence "
+                "FROM model_requests WHERE session_id=?",
+                (session_id,),
+            ).fetchone()["next_sequence"]
+            self._connection.execute(
+                """INSERT INTO model_requests
+                   (request_id, session_id, sequence, request_sha256, provider, model,
+                    status, base_message_count, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                (
+                    request_id,
+                    session_id,
+                    sequence,
+                    request_sha256,
+                    provider,
+                    model,
+                    base_message_count,
+                    now,
+                    now,
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM model_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+        assert row is not None
+        return self._model_request_from_row(row)
+
+    def mark_model_request_submitted(self, request_id: str, *, call_count: int) -> None:
+        if (
+            not isinstance(call_count, int)
+            or isinstance(call_count, bool)
+            or call_count < 0
+        ):
+            raise ValueError("model call count must be a non-negative integer")
+        now = time.time()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT status, call_count_submitted FROM model_requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"model request not found: {request_id}")
+            if row["status"] == "pending":
+                self._connection.execute(
+                    "UPDATE model_requests SET status='submitted', call_count_submitted=?, updated_at=? "
+                    "WHERE request_id=?",
+                    (call_count, now, request_id),
+                )
+            elif row["status"] == "submitted":
+                self._connection.execute(
+                    "UPDATE model_requests SET call_count_submitted=MAX(COALESCE(call_count_submitted, 0), ?), updated_at=? "
+                    "WHERE request_id=?",
+                    (call_count, now, request_id),
+                )
+            else:
+                raise ValueError(
+                    f"cannot submit a model request in state {row['status']}"
+                )
+
+    def complete_model_request(
+        self,
+        request_id: str,
+        *,
+        response: dict[str, Any],
+        call_count_after: int,
+        usage_after: dict[str, int],
+    ) -> None:
+        response_json = json.dumps(
+            response, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        if len(response_json.encode("utf-8")) > 16_000_000:
+            raise ValueError("model response exceeds the durable ledger size limit")
+        usage_json = json.dumps(usage_after, sort_keys=True, allow_nan=False)
+        if (
+            not isinstance(call_count_after, int)
+            or isinstance(call_count_after, bool)
+            or call_count_after < 0
+        ):
+            raise ValueError("model call count must be a non-negative integer")
+        for token_count in usage_after.values():
+            if (
+                not isinstance(token_count, int)
+                or isinstance(token_count, bool)
+                or token_count < 0
+            ):
+                raise ValueError("usage counts must be non-negative integers")
+        now = time.time()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT status, response_json, call_count_after, usage_json "
+                "FROM model_requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"model request not found: {request_id}")
+            if row["status"] == "completed":
+                if (
+                    row["response_json"] != response_json
+                    or row["call_count_after"] != call_count_after
+                    or row["usage_json"] != usage_json
+                ):
+                    raise ValueError(
+                        "completed model request was reused with new output"
+                    )
+                return
+            if row["status"] not in {"pending", "submitted"}:
+                raise ValueError(
+                    f"cannot complete a model request in state {row['status']}"
+                )
+            self._connection.execute(
+                """UPDATE model_requests SET status='completed', response_json=?,
+                   call_count_after=?, usage_json=?, error_type=NULL, error_message=NULL,
+                   updated_at=? WHERE request_id=?""",
+                (response_json, call_count_after, usage_json, now, request_id),
+            )
+
+    def mark_model_request_failed(
+        self,
+        request_id: str,
+        *,
+        error_type: str,
+        error_message: str = "",
+    ) -> None:
+        self._finish_model_request(
+            request_id,
+            target_status="failed",
+            allowed_statuses={"pending", "submitted", "failed"},
+            error_type=error_type,
+            error_message=error_message,
+        )
+
+    def mark_model_request_interrupted(
+        self,
+        request_id: str,
+        *,
+        error_type: str = "Interrupted",
+        error_message: str = "",
+    ) -> None:
+        self._finish_model_request(
+            request_id,
+            target_status="interrupted",
+            allowed_statuses={"submitted", "interrupted"},
+            error_type=error_type,
+            error_message=error_message,
+        )
+
+    def mark_model_request_needs_review(
+        self,
+        request_id: str,
+        *,
+        error_type: str = "AmbiguousCompletion",
+        error_message: str = "",
+    ) -> None:
+        self._finish_model_request(
+            request_id,
+            target_status="needs_review",
+            allowed_statuses={"submitted", "interrupted", "needs_review"},
+            error_type=error_type,
+            error_message=error_message,
+        )
+
+    def _finish_model_request(
+        self,
+        request_id: str,
+        *,
+        target_status: str,
+        allowed_statuses: set[str],
+        error_type: str,
+        error_message: str,
+    ) -> None:
+        if not isinstance(error_type, str) or not isinstance(error_message, str):
+            raise TypeError("model request error details must be strings")
+        now = time.time()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT status FROM model_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"model request not found: {request_id}")
+            if row["status"] not in allowed_statuses:
+                raise ValueError(
+                    f"cannot mark a model request {target_status} from {row['status']}"
+                )
+            self._connection.execute(
+                "UPDATE model_requests SET status=?, error_type=?, error_message=?, updated_at=? "
+                "WHERE request_id=?",
+                (
+                    target_status,
+                    error_type[:128],
+                    error_message[:1000],
+                    now,
+                    request_id,
+                ),
+            )
+
+    def latest_model_request(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM model_requests WHERE session_id=? "
+                "ORDER BY sequence DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return self._model_request_from_row(row) if row is not None else None
+
+    def get_model_request(self, request_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM model_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+        return self._model_request_from_row(row) if row is not None else None
+
+    def list_model_requests(
+        self, session_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM model_requests WHERE session_id=? "
+                "ORDER BY sequence DESC LIMIT ?",
+                (session_id, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [self._model_request_from_row(row) for row in reversed(rows)]
 
     def add_event(
         self, session_id: str, event_type: str, detail: dict[str, Any]

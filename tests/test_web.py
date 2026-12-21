@@ -20,6 +20,8 @@ from efficientagent.web import (
     SafeHttpClient,
     WebSearchResult,
     _PinnedHTTPSConnection,
+    redact_url_for_display,
+    sensitive_query_parameters,
 )
 
 
@@ -151,6 +153,35 @@ class SafeHttpClientTests(unittest.TestCase):
     @staticmethod
     def client_for(*ports: int) -> SafeHttpClient:
         return SafeHttpClient(allowed_ports=ports, allow_loopback_for_tests=True)
+
+    def test_sensitive_query_detection_and_display_redaction_are_encoding_safe(
+        self,
+    ) -> None:
+        urls = (
+            "https://public.example.org/?Access_Token=plain-secret",
+            "https://public.example.org/?%61pi_key=encoded-secret",
+            "https://public.example.org/?%2561ccess_token=double-encoded-secret",
+            "https://public.example.org/?refresh%255Ftoken=another-secret",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                names = sensitive_query_parameters(url)
+                self.assertTrue(names)
+                display = redact_url_for_display(url)
+                for secret in (
+                    "plain-secret",
+                    "encoded-secret",
+                    "double-encoded-secret",
+                    "another-secret",
+                ):
+                    self.assertNotIn(secret, display)
+                self.assertIn("redacted", display)
+                with self.assertRaisesRegex(ToolExecutionError, "credential-like"):
+                    SafeHttpClient().validate_url(url)
+                validated = SafeHttpClient().validate_url(
+                    url, allow_sensitive_query=True
+                )
+                self.assertIn("https://public.example.org/", validated)
 
     def test_public_client_blocks_local_and_special_destinations(self) -> None:
         client = SafeHttpClient()

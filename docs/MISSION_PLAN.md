@@ -6,14 +6,14 @@
 
 | Area | Implemented now | Important remaining gaps |
 |---|---|---|
-| Runtime/package | Canonical `src/efficientagent/`; provider-neutral `AgentRuntime`; SQLite checkpoints/events; shared-runtime CLI; compatibility imports through `src/nexuscode/` | No durable structured plan/work graph, cancellation API, GUI/API, or real subagent orchestration. |
+| Runtime/package | Canonical `src/efficientagent/`; provider-neutral `AgentRuntime`; SQLite checkpoints/events/model-request journal; shared-runtime CLI; compatibility imports through `src/nexuscode/` | No durable structured plan/work graph, cancellation API, GUI/API, or real subagent orchestration. |
 | Tools | Schema-validated workspace tools, bounded search, reversible file changes, one-shot argv and managed background/PTY, search/fetch, browser, `ask_user`, task-focused schema discovery; approval and untrusted-data boundaries | Git tools and cancellation propagation are not yet implemented; process/file checks are not an OS sandbox. |
 | Network/MCP | SSRF-resistant direct web adapters; MCP stdio and synchronous HTTP POST JSON/SSE, with shared schema validation and approvals | No long-lived HTTP GET/SSE progress/cancel/reconnect, Anthropic-native adapter, or third-party interoperability evidence. |
 | Browser | Loopback-only replaceable CDP backend, Fetch request interception, bounded extraction/screenshots, persistent owned targets, mock protocol tests | No real browser executable/device or live browser smoke test in this worker; do not expose raw CDP beyond loopback/tunnel. |
 | Skills/guidance | Selective `SKILL.md` metadata/body loading and dependencies; root `AGENTS.md`/`CLAUDE.md` | No hierarchical/global guidance precedence, auto-selection, enforced skill permissions, composition/version policy, or hooks. |
 | Efficiency | Per-task/process budgets, bounded provider/model queues, in-flight cross-task dedupe, adaptive concurrency, jittered retries/Retry-After, rate-limit metadata, latency/queue/token metrics, task-focused tool schemas, stale-result compaction | No durable cost estimates, fallback/multi-provider routing, broad benchmark suite, or verified NIM queue-time improvement. |
-| Safety/recovery | Approval gates, root checks, bounded operations, checkpoint/tool-run ledger, persistent ask-user/terminal state; interrupted side effects are not replayed | No OS sandbox, comprehensive concurrent-TOCTOU hardening, hooks/subagent controls, authenticated remote UI. |
-| Tests/docs | Local `unittest` fixtures cover CDP, interactions, managed terminal, provider retries/scheduling, context selection and existing tools | No live provider/browser/MCP interoperability test, Android/Termux test, or end-to-end production isolation validation. |
+| Safety/recovery | Approval gates, root checks, bounded operations, checkpoint/model-request/tool-run ledgers, persistent ask-user/terminal state; unknown submitted model outcomes and interrupted side effects are not replayed automatically | No OS sandbox, comprehensive concurrent-TOCTOU hardening, hooks/subagent controls, authenticated remote UI. |
+| Tests/docs | Local `unittest` fixtures cover CDP, model-request restart/recovery states, interactions, managed terminal, provider retries/scheduling, context selection and existing tools | No live provider/browser/MCP interoperability test, Android/Termux test, or end-to-end production isolation validation. |
 
 ## Browser environment assessment
 

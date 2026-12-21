@@ -12,6 +12,7 @@ from nexuscode.skills import SkillManager
 from nexuscode.storage import SessionStore
 from nexuscode.tools import ToolEngine
 
+from efficientagent.errors import ProviderError
 from efficientagent.interactions import InteractionManager
 
 
@@ -190,6 +191,227 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(len(tool_messages), 2)
         self.assertIn("Python on Termux", tool_messages[0].content)
         self.assertIn("alpha contents", tool_messages[1].content)
+
+    def test_submitted_model_request_recovery_requires_review_without_replay(self):
+        session_id = "model-submitted-interruption"
+        messages = [Message("system", "system"), Message("user", "continue safely")]
+        self.store.save_checkpoint(
+            session_id=session_id,
+            project_root=self.root,
+            task="continue safely",
+            model="test-model",
+            status="running",
+            call_count=0,
+            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            messages=messages,
+        )
+        self.store.begin_model_request(
+            request_id="request-maybe-sent",
+            session_id=session_id,
+            request_sha256="d" * 64,
+            provider="SequenceProvider",
+            model="test-model",
+            base_message_count=len(messages),
+        )
+        self.store.mark_model_request_submitted("request-maybe-sent", call_count=1)
+        provider = SequenceProvider([])
+        runtime = self.make_runtime(provider)
+
+        result = runtime.resume(session_id)
+
+        self.assertEqual(result.status, "needs_review")
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(provider.requests, [])
+        self.assertEqual(
+            self.store.latest_model_request(session_id)["status"], "needs_review"
+        )
+        self.assertEqual(self.store.load_session(session_id)["status"], "needs_review")
+
+    def test_completed_model_response_recovers_before_session_checkpoint(self):
+        session_id = "model-completed-interruption"
+        messages = [Message("system", "system"), Message("user", "finish task")]
+        self.store.save_checkpoint(
+            session_id=session_id,
+            project_root=self.root,
+            task="finish task",
+            model="test-model",
+            status="running",
+            call_count=0,
+            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            messages=messages,
+        )
+        self.store.begin_model_request(
+            request_id="request-completed",
+            session_id=session_id,
+            request_sha256="e" * 64,
+            provider="SequenceProvider",
+            model="test-model",
+            base_message_count=len(messages),
+        )
+        self.store.mark_model_request_submitted("request-completed", call_count=1)
+        self.store.complete_model_request(
+            "request-completed",
+            response={
+                "content": "recovered final answer",
+                "tool_calls": [],
+                "usage": {
+                    "input_tokens": 9,
+                    "output_tokens": 3,
+                    "total_tokens": 12,
+                },
+                "finish_reason": "stop",
+            },
+            call_count_after=1,
+            usage_after={"input_tokens": 9, "output_tokens": 3, "total_tokens": 12},
+        )
+        provider = SequenceProvider([])
+        runtime = self.make_runtime(provider)
+
+        result = runtime.resume(session_id)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.text, "recovered final answer")
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(result.usage.total_tokens, 12)
+        self.assertEqual(provider.requests, [])
+        saved = self.store.load_session(session_id)
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(saved["messages"][-1].content, "recovered final answer")
+
+    def test_completed_tool_response_is_recovered_and_tools_resume_without_replay(self):
+        session_id = "model-tool-response-interruption"
+        messages = [Message("system", "system"), Message("user", "read alpha")]
+        self.store.save_checkpoint(
+            session_id=session_id,
+            project_root=self.root,
+            task="read alpha",
+            model="test-model",
+            status="running",
+            call_count=0,
+            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            messages=messages,
+        )
+        self.store.begin_model_request(
+            request_id="request-tool-response",
+            session_id=session_id,
+            request_sha256="1" * 64,
+            provider="SequenceProvider",
+            model="test-model",
+            base_message_count=len(messages),
+        )
+        self.store.mark_model_request_submitted("request-tool-response", call_count=1)
+        self.store.complete_model_request(
+            "request-tool-response",
+            response={
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "recovered-read",
+                        "name": "read_file",
+                        "arguments": {"path": "alpha.txt"},
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+                "finish_reason": "tool_calls",
+            },
+            call_count_after=1,
+            usage_after={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+        )
+        provider = SequenceProvider([ModelResponse(content="Recovered tool output.")])
+        runtime = self.make_runtime(provider)
+
+        result = runtime.resume(session_id)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.text, "Recovered tool output.")
+        self.assertEqual(result.model_calls, 2)
+        self.assertEqual(result.usage.total_tokens, 5)
+        self.assertEqual(len(provider.requests), 1)
+        saved = self.store.load_session(session_id)
+        self.assertEqual(
+            [message.role for message in saved["messages"][-3:]],
+            ["assistant", "tool", "assistant"],
+        )
+        self.assertIn("alpha contents", saved["messages"][-2].content)
+
+    def test_pre_submission_pending_request_is_failed_then_safely_retried(self):
+        session_id = "model-pending-interruption"
+        messages = [Message("system", "system"), Message("user", "retry safely")]
+        self.store.save_checkpoint(
+            session_id=session_id,
+            project_root=self.root,
+            task="retry safely",
+            model="test-model",
+            status="running",
+            call_count=0,
+            usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            messages=messages,
+        )
+        self.store.begin_model_request(
+            request_id="request-not-sent",
+            session_id=session_id,
+            request_sha256="f" * 64,
+            provider="SequenceProvider",
+            model="test-model",
+            base_message_count=len(messages),
+        )
+        provider = SequenceProvider([ModelResponse(content="safe retry answer")])
+        runtime = self.make_runtime(provider)
+
+        result = runtime.resume(session_id)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(provider.requests), 1)
+        records = self.store.list_model_requests(session_id)
+        self.assertEqual([item["status"] for item in records], ["failed", "completed"])
+
+    def test_transport_error_after_submission_is_marked_needs_review(self):
+        class TimeoutProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                raise TimeoutError("provider response timed out")
+
+        provider = TimeoutProvider()
+        runtime = self.make_runtime(provider)
+        with self.assertRaises(TimeoutError):
+            runtime.run("A generation may have been submitted")
+
+        session_id = self.store.list_sessions()[0]["id"]
+        self.assertEqual(
+            self.store.latest_model_request(session_id)["status"], "needs_review"
+        )
+        result = runtime.resume(session_id)
+        self.assertEqual(result.status, "needs_review")
+        self.assertEqual(provider.calls, 1)
+
+    def test_retried_permanent_provider_error_requires_review(self):
+        class ProviderThatExhaustsRetries:
+            def __init__(self):
+                self.calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                raise ProviderError(
+                    "sanitized provider error", status_code=400, retry_count=1
+                )
+
+        provider = ProviderThatExhaustsRetries()
+        runtime = self.make_runtime(provider)
+        with self.assertRaises(ProviderError):
+            runtime.run("Do not replay a possibly processed retry")
+
+        session_id = self.store.list_sessions()[0]["id"]
+        record = self.store.latest_model_request(session_id)
+        self.assertEqual(record["status"], "needs_review")
+        self.assertEqual(record["error_type"], "ProviderError")
+        self.assertNotIn("sanitized provider error", record["error_message"])
+
+        result = runtime.resume(session_id)
+        self.assertEqual(result.status, "needs_review")
+        self.assertEqual(provider.calls, 1)
 
     def test_interrupted_write_is_not_replayed(self):
         call = ToolCall(

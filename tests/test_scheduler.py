@@ -37,6 +37,61 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(scheduler.calls_for("task"), 1)
         self.assertTrue(all(item.content == "answer" for item in results))
 
+    def test_submission_callbacks_run_before_provider_and_for_coalesced_calls(self):
+        entered = threading.Event()
+        release = threading.Event()
+        callback_lock = threading.Lock()
+        follower_callback = threading.Event()
+        callbacks: list[str] = []
+
+        class BlockingProvider:
+            scheduler_key = "test:submission-callback"
+
+            def complete(self, request):
+                with callback_lock:
+                    self_seen = tuple(callbacks)
+                if "leader" not in self_seen:
+                    raise AssertionError(
+                        "provider was called before its ledger callback"
+                    )
+                entered.set()
+                release.wait(timeout=2)
+                return ModelResponse(content="done")
+
+        scheduler = ModelScheduler(BlockingProvider(), max_concurrency=2)
+        request = ModelRequest(messages=(Message("user", "durable"),))
+
+        def record(name: str):
+            def callback():
+                with callback_lock:
+                    callbacks.append(name)
+                if name == "follower":
+                    follower_callback.set()
+
+            return callback
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                scheduler.complete,
+                "leader-task",
+                request,
+                on_submitted=record("leader"),
+            )
+            self.assertTrue(entered.wait(timeout=1))
+            second = pool.submit(
+                scheduler.complete,
+                "follower-task",
+                request,
+                on_submitted=record("follower"),
+            )
+            self.assertTrue(follower_callback.wait(timeout=1))
+            release.set()
+            self.assertEqual(first.result(timeout=2).content, "done")
+            self.assertEqual(second.result(timeout=2).content, "done")
+
+        self.assertEqual(sorted(callbacks), ["follower", "leader"])
+        self.assertEqual(len(scheduler.request_fingerprint(request)), 64)
+
     def test_task_and_process_budgets_are_enforced(self):
         provider = CountingProvider()
         scheduler = ModelScheduler(provider, max_calls_per_task=1, max_total_calls=2)

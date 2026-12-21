@@ -122,6 +122,116 @@ class ContextAndStorageTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_model_request_ledger_persists_states_and_completed_response(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = SessionStore(root / "model-requests.sqlite3")
+            try:
+                store.save_checkpoint(
+                    session_id="model-ledger-session",
+                    project_root=root,
+                    task="test model ledger",
+                    model="test-model",
+                    status="running",
+                    call_count=0,
+                    usage={},
+                    messages=[Message("user", "test model ledger")],
+                )
+                response = {
+                    "content": "safe completion",
+                    "tool_calls": [],
+                    "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+                    "finish_reason": "stop",
+                }
+                store.begin_model_request(
+                    request_id="model-request-complete",
+                    session_id="model-ledger-session",
+                    request_sha256="a" * 64,
+                    provider="test-provider",
+                    model="test-model",
+                    base_message_count=1,
+                )
+                self.assertEqual(
+                    store.get_model_request("model-request-complete")["status"],
+                    "pending",
+                )
+                store.mark_model_request_submitted(
+                    "model-request-complete", call_count=1
+                )
+                self.assertEqual(
+                    store.latest_model_request("model-ledger-session")["status"],
+                    "submitted",
+                )
+                store.complete_model_request(
+                    "model-request-complete",
+                    response=response,
+                    call_count_after=1,
+                    usage_after={
+                        "input_tokens": 4,
+                        "output_tokens": 2,
+                        "total_tokens": 6,
+                    },
+                )
+                completed = store.latest_model_request("model-ledger-session")
+                self.assertEqual(completed["status"], "completed")
+                self.assertEqual(completed["response"], response)
+                self.assertEqual(completed["usage_after"]["total_tokens"], 6)
+
+                store.begin_model_request(
+                    request_id="model-request-failed",
+                    session_id="model-ledger-session",
+                    request_sha256="b" * 64,
+                    provider="test-provider",
+                    model="test-model",
+                    base_message_count=2,
+                )
+                store.mark_model_request_failed(
+                    "model-request-failed",
+                    error_type="RejectedBeforeSubmit",
+                    error_message="not sent",
+                )
+
+                store.begin_model_request(
+                    request_id="model-request-interrupted",
+                    session_id="model-ledger-session",
+                    request_sha256="c" * 64,
+                    provider="test-provider",
+                    model="test-model",
+                    base_message_count=2,
+                )
+                store.mark_model_request_submitted(
+                    "model-request-interrupted", call_count=2
+                )
+                store.mark_model_request_interrupted(
+                    "model-request-interrupted",
+                    error_type="KeyboardInterrupt",
+                    error_message="unknown completion",
+                )
+                store.mark_model_request_needs_review(
+                    "model-request-interrupted",
+                    error_type="RecoveryRequired",
+                    error_message="manual review",
+                )
+                states = {
+                    item["request_id"]: item["status"]
+                    for item in store.list_model_requests("model-ledger-session")
+                }
+                self.assertEqual(states["model-request-complete"], "completed")
+                self.assertEqual(states["model-request-failed"], "failed")
+                self.assertEqual(states["model-request-interrupted"], "needs_review")
+
+                store.close()
+                store = SessionStore(root / "model-requests.sqlite3")
+                reopened = store.get_model_request("model-request-complete")
+                self.assertEqual(reopened["response"], response)
+                self.assertEqual(reopened["usage_after"]["total_tokens"], 6)
+                self.assertEqual(
+                    store.latest_model_request("model-ledger-session")["status"],
+                    "needs_review",
+                )
+            finally:
+                store.close()
+
     def test_checkpoint_round_trip_and_tool_id_integrity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

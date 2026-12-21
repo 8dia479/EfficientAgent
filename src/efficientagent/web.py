@@ -203,7 +203,70 @@ class _TransientHttpError(ToolExecutionError):
     """A connection failure eligible for a bounded idempotent GET retry."""
 
 
-def _normalize_http_url(url: str) -> _ParsedURL:
+def _is_sensitive_query_name(name: str) -> bool:
+    decoded_name = name
+    for _ in range(5):
+        further_decoded = urllib.parse.unquote_plus(decoded_name)
+        if further_decoded == decoded_name:
+            break
+        decoded_name = further_decoded
+    normalized_name = re.sub(r"[^a-z0-9]", "", decoded_name.lower())
+    return normalized_name in _SENSITIVE_QUERY_NAMES or any(
+        normalized_name.endswith(suffix) for suffix in _SENSITIVE_QUERY_SUFFIXES
+    )
+
+
+def sensitive_query_parameters(url: str) -> tuple[str, ...]:
+    """Return credential-like query names after bounded URL decoding."""
+    if not isinstance(url, str) or len(url) > 4096:
+        return ()
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        fields = urllib.parse.parse_qsl(
+            parsed.query.replace(";", "&"), keep_blank_values=True, max_num_fields=100
+        )
+    except (ValueError, UnicodeError):
+        return ()
+    return tuple(
+        name[:128] for name, _value in fields if _is_sensitive_query_name(name)
+    )
+
+
+def redact_url_for_display(url: str) -> str:
+    """Remove URL userinfo/fragments and mask credential-like query values."""
+    if not isinstance(url, str) or len(url) > 4096:
+        return "(URL unavailable)"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return "(URL unavailable)"
+        host = parsed.hostname
+        host_display = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        default_port = 443 if parsed.scheme.lower() == "https" else 80
+        authority = (
+            host_display
+            if port is None or port == default_port
+            else f"{host_display}:{port}"
+        )
+        fields = urllib.parse.parse_qsl(
+            parsed.query.replace(";", "&"),
+            keep_blank_values=True,
+            max_num_fields=100,
+        )
+        safe_fields = [
+            (name, "[redacted]" if _is_sensitive_query_name(name) else value)
+            for name, value in fields
+        ]
+        query = urllib.parse.urlencode(safe_fields, doseq=True)
+        return urllib.parse.urlunsplit(
+            (parsed.scheme.lower(), authority, parsed.path, query, "")
+        )[:4096]
+    except (ValueError, UnicodeError):
+        return "(URL unavailable)"
+
+
+def _normalize_http_url(url: str, *, reject_sensitive_query: bool = True) -> _ParsedURL:
     if not isinstance(url, str) or not url or len(url) > 4096:
         raise ToolExecutionError("URL must be a non-empty string up to 4096 characters")
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url) or "\\" in url:
@@ -257,25 +320,15 @@ def _normalize_http_url(url: str) -> _ParsedURL:
                 raise ToolExecutionError("URL host is not a valid DNS name")
 
     try:
-        query_fields = urllib.parse.parse_qsl(
+        urllib.parse.parse_qsl(
             parsed.query.replace(";", "&"), keep_blank_values=True, max_num_fields=100
         )
     except ValueError as exc:
         raise ToolExecutionError("URL query has too many parameters") from exc
-    for name, _value in query_fields:
-        decoded_name = name
-        for _ in range(5):
-            further_decoded = urllib.parse.unquote(decoded_name)
-            if further_decoded == decoded_name:
-                break
-            decoded_name = further_decoded
-        normalized_name = re.sub(r"[^a-z0-9]", "", decoded_name.lower())
-        if normalized_name in _SENSITIVE_QUERY_NAMES or any(
-            normalized_name.endswith(suffix) for suffix in _SENSITIVE_QUERY_SUFFIXES
-        ):
-            raise ToolExecutionError(
-                "URLs with credential-like query parameter names are blocked"
-            )
+    if reject_sensitive_query and sensitive_query_parameters(url):
+        raise ToolExecutionError(
+            "URLs with credential-like query parameter names are blocked"
+        )
 
     default_port = 443 if scheme == "https" else 80
     port = default_port if port is None else port
@@ -454,9 +507,18 @@ class SafeHttpClient:
         self._max_cache_entries = 32
         self._max_cache_body_bytes = 500_000
 
-    def validate_url(self, url: str) -> str:
-        """Validate URL syntax, port, and literal IPs without resolving DNS."""
-        parsed = _normalize_http_url(url)
+    def validate_url(self, url: str, *, allow_sensitive_query: bool = False) -> str:
+        """Validate URL syntax, port, and literal IPs without resolving DNS.
+
+        Credential-like query names are rejected by default. Browser requests may
+        opt into validation-only handling so the browser approval layer can gate the
+        exact request while masking its values from approval details.
+        """
+        if not isinstance(allow_sensitive_query, bool):
+            raise TypeError("allow_sensitive_query must be a boolean")
+        parsed = _normalize_http_url(
+            url, reject_sensitive_query=not allow_sensitive_query
+        )
         if parsed.port not in self._allowed_ports:
             raise ToolExecutionError("destination TCP port is not allowed")
         try:

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .context import BASE_SYSTEM_PROMPT, ContextManager
-from .errors import ModelCallLimitExceeded, SessionError
-from .models import Message, ModelRequest, Usage
+from .errors import ModelCallLimitExceeded, ProviderError, SessionError
+from .models import Message, ModelRequest, ModelResponse, ToolCall, Usage
 from .scheduler import ModelScheduler
 from .skills import SkillManager
 from .storage import SessionStore
@@ -134,6 +134,12 @@ class AgentRuntime:
 
         assert session_id is not None
         self.scheduler.restore_task_usage(session_id, call_count)
+        if is_resume:
+            call_count, usage, recovered_result = self._recover_model_request(
+                session_id, task_text, messages, call_count, usage
+            )
+            if recovered_result is not None:
+                return recovered_result
         self._checkpoint(session_id, task_text, messages, call_count, usage, "running")
         self._emit(
             "session_started" if not is_resume else "session_resumed",
@@ -141,6 +147,7 @@ class AgentRuntime:
             task=task_text,
         )
 
+        active_model_request_id: str | None = None
         try:
             while True:
                 last = messages[-1]
@@ -209,14 +216,48 @@ class AgentRuntime:
                 approximate_tokens = self.context.estimate_tokens(
                     prepared
                 ) + self.context.estimate_tool_tokens(tool_definitions)
+                request_id = str(uuid.uuid4())
+                self.store.begin_model_request(
+                    request_id=request_id,
+                    session_id=session_id,
+                    request_sha256=self.scheduler.request_fingerprint(request),
+                    provider=type(self.scheduler.provider).__name__,
+                    model=self.model_name,
+                    base_message_count=len(messages),
+                )
+                active_model_request_id = request_id
                 self._emit(
                     "model_request",
                     session_id,
+                    request_id=request_id,
+                    status="pending",
                     approximate_input_tokens=approximate_tokens,
                 )
-                response = self.scheduler.complete(session_id, request)
+
+                def mark_submitted(model_request_id: str = request_id) -> None:
+                    self.store.mark_model_request_submitted(
+                        model_request_id,
+                        call_count=self.scheduler.calls_for(session_id),
+                    )
+
+                response = self.scheduler.complete(
+                    session_id, request, on_submitted=mark_submitted
+                )
                 call_count = self.scheduler.calls_for(session_id)
-                usage = usage + response.usage
+                next_usage = usage + response.usage
+                response_data = self._model_response_to_dict(response)
+                self.store.complete_model_request(
+                    request_id,
+                    response=response_data,
+                    call_count_after=call_count,
+                    usage_after={
+                        "input_tokens": next_usage.input_tokens,
+                        "output_tokens": next_usage.output_tokens,
+                        "total_tokens": next_usage.total_tokens,
+                    },
+                )
+                active_model_request_id = None
+                usage = next_usage
                 assistant = Message(
                     role="assistant",
                     content=response.content,
@@ -249,6 +290,29 @@ class AgentRuntime:
                         session_id, "completed", final_text, call_count, usage
                     )
         except ModelCallLimitExceeded as exc:
+            needs_review = (
+                self._settle_model_request_failure(active_model_request_id, exc)
+                if active_model_request_id is not None
+                else False
+            )
+            call_count = self.scheduler.calls_for(session_id)
+            status = "needs_review" if needs_review else "call_budget_exhausted"
+            self._checkpoint(session_id, task_text, messages, call_count, usage, status)
+            if needs_review:
+                text = (
+                    "A submitted model request may have been processed. It was not "
+                    "automatically replayed; review provider/session state before starting a new task."
+                )
+                return AgentResult(session_id, status, text, call_count, usage)
+            return AgentResult(
+                session_id, "call_budget_exhausted", str(exc), call_count, usage
+            )
+        except BaseException as exc:
+            needs_review = (
+                self._settle_model_request_failure(active_model_request_id, exc)
+                if active_model_request_id is not None
+                else False
+            )
             call_count = self.scheduler.calls_for(session_id)
             self._checkpoint(
                 session_id,
@@ -256,20 +320,254 @@ class AgentRuntime:
                 messages,
                 call_count,
                 usage,
-                "call_budget_exhausted",
-            )
-            return AgentResult(
-                session_id, "call_budget_exhausted", str(exc), call_count, usage
-            )
-        except BaseException:
-            call_count = self.scheduler.calls_for(session_id)
-            self._checkpoint(
-                session_id, task_text, messages, call_count, usage, "failed"
+                "needs_review" if needs_review else "failed",
             )
             raise
 
     def resume(self, session_id: str) -> AgentResult:
         return self.run(None, session_id=session_id)
+
+    @staticmethod
+    def _model_response_to_dict(response: ModelResponse) -> dict[str, Any]:
+        return {
+            "content": response.content,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments": dict(call.arguments),
+                }
+                for call in response.tool_calls
+            ],
+            "usage": {
+                "input_tokens": response.usage.input_tokens,
+                "output_tokens": response.usage.output_tokens,
+                "total_tokens": response.usage.total_tokens,
+            },
+            "finish_reason": response.finish_reason,
+        }
+
+    @staticmethod
+    def _usage_from_mapping(value: Mapping[str, Any]) -> Usage:
+        counts: dict[str, int] = {}
+        for key in ("input_tokens", "output_tokens", "total_tokens"):
+            count = value.get(key, 0)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise SessionError("Stored model-request usage is malformed")
+            counts[key] = count
+        return Usage(**counts)
+
+    @classmethod
+    def _model_response_from_dict(cls, value: Any) -> ModelResponse:
+        if not isinstance(value, Mapping):
+            raise SessionError("Stored model response is missing or malformed")
+        content = value.get("content")
+        if content is not None and not isinstance(content, str):
+            raise SessionError("Stored model response content is malformed")
+        raw_calls = value.get("tool_calls", [])
+        if not isinstance(raw_calls, list):
+            raise SessionError("Stored model response tool calls are malformed")
+        calls: list[ToolCall] = []
+        for raw in raw_calls:
+            if (
+                not isinstance(raw, Mapping)
+                or not isinstance(raw.get("id"), str)
+                or not isinstance(raw.get("name"), str)
+                or not isinstance(raw.get("arguments", {}), Mapping)
+            ):
+                raise SessionError("Stored model response tool call is malformed")
+            calls.append(
+                ToolCall(
+                    id=raw["id"],
+                    name=raw["name"],
+                    arguments=dict(raw.get("arguments", {})),
+                )
+            )
+        raw_usage = value.get("usage", {})
+        if not isinstance(raw_usage, Mapping):
+            raise SessionError("Stored model response usage is malformed")
+        finish_reason = value.get("finish_reason")
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise SessionError("Stored model response finish reason is malformed")
+        return ModelResponse(
+            content=content,
+            tool_calls=tuple(calls),
+            usage=cls._usage_from_mapping(raw_usage),
+            finish_reason=finish_reason,
+        )
+
+    def _recover_model_request(
+        self,
+        session_id: str,
+        task: str,
+        messages: list[Message],
+        call_count: int,
+        usage: Usage,
+    ) -> tuple[int, Usage, AgentResult | None]:
+        record = self.store.latest_model_request(session_id)
+        if record is None:
+            return call_count, usage, None
+
+        status = record["status"]
+        request_id = record["request_id"]
+        if status == "pending":
+            self.store.mark_model_request_failed(
+                request_id,
+                error_type="ProcessInterruptedBeforeSubmission",
+                error_message="The prepared request was not submitted and may be retried.",
+            )
+            self._emit(
+                "model_request_recovered",
+                session_id,
+                request_id=request_id,
+                status="failed",
+                safe_to_retry=True,
+            )
+            return call_count, usage, None
+
+        if status in {"submitted", "interrupted"}:
+            self.store.mark_model_request_needs_review(
+                request_id,
+                error_type="ProcessInterruptedAfterSubmission",
+                error_message="The provider may have processed this request; it was not replayed.",
+            )
+            status = "needs_review"
+
+        if status == "needs_review":
+            submitted_count = record.get("call_count_submitted")
+            if isinstance(submitted_count, int) and not isinstance(
+                submitted_count, bool
+            ):
+                call_count = max(call_count, submitted_count)
+                self.scheduler.restore_task_usage(session_id, call_count)
+            self._checkpoint(
+                session_id, task, messages, call_count, usage, "needs_review"
+            )
+            text = (
+                "A model request may have been processed before the runtime stopped. "
+                "It was not automatically replayed; review provider/session state before starting a new task."
+            )
+            self._emit(
+                "model_request_needs_review",
+                session_id,
+                request_id=request_id,
+                status="needs_review",
+            )
+            return (
+                call_count,
+                usage,
+                AgentResult(session_id, "needs_review", text, call_count, usage),
+            )
+
+        if status == "failed":
+            return call_count, usage, None
+        if status != "completed":
+            raise SessionError(f"Unknown model request state: {status}")
+
+        response = self._model_response_from_dict(record.get("response"))
+        base_count = record.get("base_message_count")
+        if (
+            not isinstance(base_count, int)
+            or isinstance(base_count, bool)
+            or base_count < 0
+        ):
+            raise SessionError("Stored model request message position is malformed")
+        assistant = Message(
+            role="assistant",
+            content=response.content,
+            tool_calls=response.tool_calls,
+        )
+        if len(messages) < base_count:
+            raise SessionError("Saved messages precede the completed model request")
+        if len(messages) == base_count:
+            messages.append(assistant)
+        elif messages[base_count] != assistant:
+            raise SessionError(
+                "Saved messages do not match the completed model response; manual review is required"
+            )
+
+        saved_call_count = record.get("call_count_after")
+        if not isinstance(saved_call_count, int) or isinstance(saved_call_count, bool):
+            raise SessionError("Stored completed model request has no call count")
+        call_count = max(call_count, saved_call_count)
+        usage_after = record.get("usage_after")
+        if not isinstance(usage_after, Mapping):
+            raise SessionError("Stored completed model request has no usage checkpoint")
+        usage = self._usage_from_mapping(usage_after)
+        self.scheduler.restore_task_usage(session_id, call_count)
+        self._checkpoint(session_id, task, messages, call_count, usage, "running")
+        self._emit(
+            "model_request_recovered",
+            session_id,
+            request_id=request_id,
+            status="completed",
+            tool_calls=len(response.tool_calls),
+        )
+        if not response.tool_calls:
+            final_text = response.content or ""
+            self._checkpoint(session_id, task, messages, call_count, usage, "completed")
+            self._emit(
+                "session_completed",
+                session_id,
+                model_calls=call_count,
+                recovered=True,
+            )
+            return (
+                call_count,
+                usage,
+                AgentResult(session_id, "completed", final_text, call_count, usage),
+            )
+        return call_count, usage, None
+
+    def _settle_model_request_failure(
+        self, request_id: str, error: BaseException
+    ) -> bool:
+        record = self.store.get_model_request(request_id)
+        if record is None:
+            return False
+        status = record["status"]
+        if status == "pending":
+            self.store.mark_model_request_failed(
+                request_id,
+                error_type=type(error).__name__,
+                error_message="The provider request was not submitted.",
+            )
+            return False
+        if status == "submitted":
+            if isinstance(error, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                self.store.mark_model_request_interrupted(
+                    request_id,
+                    error_type=type(error).__name__,
+                    error_message="Runtime interruption after submission; completion is unknown.",
+                )
+                return True
+            if isinstance(error, ProviderError) and error.status_code is not None:
+                status_code = error.status_code
+                if (
+                    error.retry_count == 0
+                    and 400 <= status_code < 500
+                    and status_code not in {408, 409, 425, 429}
+                ):
+                    self.store.mark_model_request_failed(
+                        request_id,
+                        error_type=f"ProviderHTTP{status_code}",
+                        error_message="Provider rejected the request without a model response.",
+                    )
+                    return False
+            self.store.mark_model_request_needs_review(
+                request_id,
+                error_type=type(error).__name__,
+                error_message="The provider may have processed the request; no response was durably recorded.",
+            )
+            return True
+        if status in {"interrupted", "needs_review"}:
+            self.store.mark_model_request_needs_review(
+                request_id,
+                error_type=type(error).__name__,
+                error_message="The provider may have processed the request; it was not replayed.",
+            )
+            return True
+        return False
 
     def _execute_tool_batch(
         self, session_id: str, calls: tuple

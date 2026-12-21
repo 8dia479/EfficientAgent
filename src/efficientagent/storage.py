@@ -1,0 +1,572 @@
+"""SQLite-backed sessions and conservative tool-execution checkpoints."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .models import Message, ToolCall
+
+
+def _message_to_dict(message: Message) -> dict[str, Any]:
+    return {
+        "role": message.role,
+        "content": message.content,
+        "name": message.name,
+        "tool_call_id": message.tool_call_id,
+        "tool_calls": [
+            {"id": call.id, "name": call.name, "arguments": dict(call.arguments)}
+            for call in message.tool_calls
+        ],
+    }
+
+
+def _dict_to_message(value: dict[str, Any]) -> Message:
+    return Message(
+        role=value["role"],
+        content=value.get("content"),
+        name=value.get("name"),
+        tool_call_id=value.get("tool_call_id"),
+        tool_calls=tuple(
+            ToolCall(
+                id=item["id"], name=item["name"], arguments=item.get("arguments", {})
+            )
+            for item in value.get("tool_calls", [])
+        ),
+    )
+
+
+class SessionStore:
+    """A single-process SQLite store; database contains conversation/tool output."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = str(path)
+        db_path = None if self.path == ":memory:" else Path(self.path)
+        if db_path is not None:
+            # Create new state directories privately without changing permissions on
+            # an arbitrary pre-existing parent (for example, /tmp).
+            db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if db_path.is_symlink():
+                raise ValueError("refusing to use a symlink as the session database")
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(
+            self.path, check_same_thread=False, timeout=10
+        )
+        if db_path is not None:
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA journal_mode = WAL")
+        self._connection.execute("PRAGMA synchronous = FULL")
+        self._connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                project_root TEXT NOT NULL,
+                task TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL,
+                call_count INTEGER NOT NULL DEFAULT 0,
+                usage_json TEXT NOT NULL DEFAULT '{}',
+                messages_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tool_runs (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                call_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                arguments_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT,
+                read_only INTEGER NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (session_id, call_id)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS interactions (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                tool_call_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                response_json TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(session_id, tool_call_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_interactions_session_status
+                ON interactions(session_id, status, updated_at);
+            CREATE TABLE IF NOT EXISTS managed_terminals (
+                terminal_id TEXT PRIMARY KEY,
+                agent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                tool_call_id TEXT NOT NULL,
+                pid INTEGER,
+                supervisor_pid INTEGER,
+                socket_path TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                command_name TEXT NOT NULL,
+                command_sha256 TEXT NOT NULL,
+                use_pty INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                timed_out INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_terminals_session_status
+                ON managed_terminals(agent_session_id, status, updated_at);
+            """
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def save_checkpoint(
+        self,
+        *,
+        session_id: str,
+        project_root: Path,
+        task: str,
+        model: str,
+        status: str,
+        call_count: int,
+        usage: dict[str, int],
+        messages: tuple[Message, ...] | list[Message],
+    ) -> None:
+        now = time.time()
+        messages_json = json.dumps(
+            [_message_to_dict(item) for item in messages], ensure_ascii=False
+        )
+        usage_json = json.dumps(usage, sort_keys=True)
+        with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT INTO sessions
+                   (id, project_root, task, model, status, call_count, usage_json, messages_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     project_root=excluded.project_root, task=excluded.task, model=excluded.model,
+                     status=excluded.status, call_count=excluded.call_count, usage_json=excluded.usage_json,
+                     messages_json=excluded.messages_json, updated_at=excluded.updated_at""",
+                (
+                    session_id,
+                    str(project_root.resolve()),
+                    task,
+                    model,
+                    status,
+                    call_count,
+                    usage_json,
+                    messages_json,
+                    now,
+                    now,
+                ),
+            )
+
+    def load_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "project_root": row["project_root"],
+            "task": row["task"],
+            "model": row["model"],
+            "status": row["status"],
+            "call_count": row["call_count"],
+            "usage": json.loads(row["usage_json"]),
+            "messages": [
+                _dict_to_message(item) for item in json.loads(row["messages_json"])
+            ],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, project_root, task, model, status, call_count, created_at, updated_at "
+                "FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def begin_tool_run(
+        self,
+        *,
+        session_id: str,
+        call: ToolCall,
+        read_only: bool,
+    ) -> dict[str, Any] | None:
+        """Insert pending record; return existing state if this call was seen before."""
+        args = json.dumps(dict(call.arguments), sort_keys=True, ensure_ascii=False)
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT * FROM tool_runs WHERE session_id = ? AND call_id = ?",
+                (session_id, call.id),
+            ).fetchone()
+            if row:
+                saved_arguments = json.loads(row["arguments_json"])
+                if row["name"] != call.name or saved_arguments != dict(call.arguments):
+                    raise ValueError(
+                        "tool call ID was reused with different name or arguments"
+                    )
+                return {
+                    "status": row["status"],
+                    "name": row["name"],
+                    "arguments": saved_arguments,
+                    "result": json.loads(row["result_json"])
+                    if row["result_json"]
+                    else None,
+                    "read_only": bool(row["read_only"]),
+                }
+            self._connection.execute(
+                """INSERT INTO tool_runs
+                   (session_id, call_id, name, arguments_json, status, read_only, updated_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
+                (session_id, call.id, call.name, args, int(read_only), time.time()),
+            )
+        return None
+
+    def complete_tool_run(
+        self, session_id: str, call_id: str, result: dict[str, Any]
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE tool_runs SET status='completed', result_json=?, updated_at=? "
+                "WHERE session_id=? AND call_id=?",
+                (
+                    json.dumps(result, ensure_ascii=False),
+                    time.time(),
+                    session_id,
+                    call_id,
+                ),
+            )
+
+    def mark_tool_interrupted(
+        self, session_id: str, call_id: str, result: dict[str, Any]
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE tool_runs SET status='interrupted', result_json=?, updated_at=? "
+                "WHERE session_id=? AND call_id=?",
+                (
+                    json.dumps(result, ensure_ascii=False),
+                    time.time(),
+                    session_id,
+                    call_id,
+                ),
+            )
+
+    def add_event(
+        self, session_id: str, event_type: str, detail: dict[str, Any]
+    ) -> None:
+        detail_json = json.dumps(detail, ensure_ascii=False, allow_nan=False)
+        if len(detail_json.encode("utf-8")) > 256_000:
+            detail_json = json.dumps(
+                {"notice": "event detail truncated", "event_type": event_type[:80]},
+                ensure_ascii=False,
+            )
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO events(session_id, event_type, detail_json, created_at) VALUES(?, ?, ?, ?)",
+                (session_id, event_type[:100], detail_json, time.time()),
+            )
+
+    def list_events(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
+            raise ValueError("invalid event session id")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, event_type, detail_json, created_at FROM events "
+                "WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "event_type": row["event_type"],
+                "detail": json.loads(row["detail_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in reversed(rows)
+        ]
+
+    @staticmethod
+    def _interaction_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "tool_call_id": row["tool_call_id"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "request": json.loads(row["request_json"]),
+            "response": json.loads(row["response_json"])
+            if row["response_json"] is not None
+            else None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_or_load_interaction(
+        self,
+        *,
+        interaction_id: str,
+        session_id: str,
+        tool_call_id: str,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        request_json = json.dumps(
+            request, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+        if len(request_json.encode("utf-8")) > 16_384:
+            raise ValueError("interaction request exceeds its storage limit")
+        now = time.time()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT * FROM interactions WHERE session_id=? AND tool_call_id=?",
+                (session_id, tool_call_id),
+            ).fetchone()
+            if row is not None:
+                if json.loads(row["request_json"]) != request:
+                    raise ValueError(
+                        "interaction tool-call id was reused with different content"
+                    )
+                return self._interaction_from_row(row)
+            self._connection.execute(
+                """INSERT INTO interactions
+                   (id, session_id, tool_call_id, kind, status, request_json, response_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)""",
+                (
+                    interaction_id,
+                    session_id,
+                    tool_call_id,
+                    str(request.get("kind", "question")),
+                    request_json,
+                    now,
+                    now,
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("could not persist the interaction request")
+        return self._interaction_from_row(row)
+
+    def load_interaction(self, interaction_id: str) -> dict[str, Any] | None:
+        if not isinstance(interaction_id, str) or len(interaction_id) > 64:
+            return None
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+        return self._interaction_from_row(row) if row is not None else None
+
+    def answer_interaction(
+        self, interaction_id: str, response: dict[str, Any]
+    ) -> dict[str, Any]:
+        response_json = json.dumps(
+            response, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+        if len(response_json.encode("utf-8")) > 16_384:
+            raise ValueError("interaction response exceeds its storage limit")
+        status = "cancelled" if response.get("cancelled") is True else "answered"
+        now = time.time()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT * FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("interaction not found")
+            if row["status"] != "pending":
+                existing_response = (
+                    json.loads(row["response_json"])
+                    if row["response_json"] is not None
+                    else None
+                )
+                if existing_response == response:
+                    return self._interaction_from_row(row)
+                raise ValueError("interaction has already been answered")
+            self._connection.execute(
+                "UPDATE interactions SET status=?, response_json=?, updated_at=? WHERE id=? AND status='pending'",
+                (status, response_json, now, interaction_id),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("interaction disappeared while saving its response")
+        return self._interaction_from_row(row)
+
+    def list_interactions(
+        self,
+        *,
+        session_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if status not in {None, "pending", "answered", "cancelled"}:
+            raise ValueError("invalid interaction status filter")
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if session_id is not None:
+            clauses.append("session_id=?")
+            parameters.append(session_id)
+        if status is not None:
+            clauses.append("status=?")
+            parameters.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        parameters.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT * FROM interactions{where} ORDER BY updated_at DESC LIMIT ?",
+                parameters,
+            ).fetchall()
+        return [self._interaction_from_row(row) for row in rows]
+
+    @staticmethod
+    def _terminal_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["use_pty"] = bool(result["use_pty"])
+        result["timed_out"] = bool(result["timed_out"])
+        return result
+
+    def create_terminal_session(
+        self,
+        *,
+        terminal_id: str,
+        agent_session_id: str,
+        tool_call_id: str,
+        pid: int | None,
+        supervisor_pid: int | None,
+        socket_path: str,
+        cwd: str,
+        command_name: str,
+        command_sha256: str,
+        use_pty: bool,
+        status: str,
+    ) -> dict[str, Any]:
+        if status not in {"starting", "running", "failed"}:
+            raise ValueError("invalid initial terminal status")
+        now = time.time()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT INTO managed_terminals
+                   (terminal_id, agent_session_id, tool_call_id, pid, supervisor_pid, socket_path, cwd,
+                    command_name, command_sha256, use_pty, status, exit_code, timed_out, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)""",
+                (
+                    terminal_id,
+                    agent_session_id,
+                    tool_call_id,
+                    pid,
+                    supervisor_pid,
+                    socket_path,
+                    cwd,
+                    command_name,
+                    command_sha256,
+                    int(use_pty),
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM managed_terminals WHERE terminal_id=?", (terminal_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("terminal session was not persisted")
+        return self._terminal_from_row(row)
+
+    def load_terminal_session(self, terminal_id: str) -> dict[str, Any] | None:
+        if not isinstance(terminal_id, str) or len(terminal_id) > 64:
+            return None
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM managed_terminals WHERE terminal_id=?", (terminal_id,)
+            ).fetchone()
+        return self._terminal_from_row(row) if row is not None else None
+
+    def update_terminal_session(
+        self, terminal_id: str, **updates: Any
+    ) -> dict[str, Any] | None:
+        allowed = {"pid", "supervisor_pid", "status", "exit_code", "timed_out"}
+        if not updates or set(updates) - allowed:
+            raise ValueError("invalid terminal session update")
+        if "status" in updates and updates["status"] not in {
+            "starting",
+            "running",
+            "exited",
+            "timed_out",
+            "stopped",
+            "lost",
+            "failed",
+        }:
+            raise ValueError("invalid terminal status")
+        if "timed_out" in updates:
+            updates["timed_out"] = int(bool(updates["timed_out"]))
+        assignments = ", ".join(f"{name}=?" for name in updates)
+        parameters = list(updates.values()) + [time.time(), terminal_id]
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE managed_terminals SET {assignments}, updated_at=? WHERE terminal_id=?",
+                parameters,
+            )
+            row = self._connection.execute(
+                "SELECT * FROM managed_terminals WHERE terminal_id=?", (terminal_id,)
+            ).fetchone()
+        return self._terminal_from_row(row) if row is not None else None
+
+    def list_terminal_sessions(
+        self,
+        *,
+        agent_session_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        valid_statuses = {
+            "starting",
+            "running",
+            "exited",
+            "timed_out",
+            "stopped",
+            "lost",
+            "failed",
+        }
+        if status is not None and status not in valid_statuses:
+            raise ValueError("invalid terminal status filter")
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if agent_session_id is not None:
+            clauses.append("agent_session_id=?")
+            parameters.append(agent_session_id)
+        if status is not None:
+            clauses.append("status=?")
+            parameters.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        parameters.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT * FROM managed_terminals{where} ORDER BY updated_at DESC LIMIT ?",
+                parameters,
+            ).fetchall()
+        return [self._terminal_from_row(row) for row in rows]

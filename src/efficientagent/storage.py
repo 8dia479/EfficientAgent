@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -124,6 +125,22 @@ class SessionStore:
                 detail_json TEXT NOT NULL,
                 created_at REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_events_session_id
+                ON events(session_id, id);
+            CREATE TABLE IF NOT EXISTS runtime_tasks (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                error_type TEXT,
+                model_calls INTEGER NOT NULL DEFAULT 0,
+                usage_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_runtime_tasks_session_created
+                ON runtime_tasks(session_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS interactions (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -234,6 +251,125 @@ class SessionStore:
                 (max(1, min(limit, 500)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    @staticmethod
+    def _task_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "task_id": row["task_id"],
+            "session_id": row["session_id"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "error_type": row["error_type"],
+            "model_calls": row["model_calls"],
+            "usage": json.loads(row["usage_json"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def save_task_record(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        status: str,
+        created_at: float,
+        started_at: float | None = None,
+        finished_at: float | None = None,
+        error_type: str | None = None,
+        model_calls: int = 0,
+        usage: dict[str, int] | None = None,
+    ) -> None:
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or len(task_id) > 128
+            or not isinstance(session_id, str)
+            or not session_id
+            or len(session_id) > 128
+        ):
+            raise ValueError("invalid task or session id")
+        if not isinstance(status, str) or not status or len(status) > 64:
+            raise ValueError("invalid task status")
+        if (
+            not isinstance(model_calls, int)
+            or isinstance(model_calls, bool)
+            or model_calls < 0
+        ):
+            raise ValueError("model_calls must be a non-negative integer")
+        for timestamp in (created_at, started_at, finished_at):
+            if timestamp is not None and (
+                isinstance(timestamp, bool)
+                or not isinstance(timestamp, (int, float))
+                or not math.isfinite(float(timestamp))
+            ):
+                raise ValueError("task timestamps must be finite numbers")
+        if error_type is not None and (
+            not isinstance(error_type, str) or len(error_type) > 128
+        ):
+            raise ValueError("error_type must be a bounded string")
+        safe_usage = {} if usage is None else dict(usage)
+        if any(
+            not isinstance(key, str)
+            or not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+            for key, value in safe_usage.items()
+        ):
+            raise ValueError("task usage values must be non-negative integers")
+        usage_json = json.dumps(safe_usage, sort_keys=True, allow_nan=False)
+        now = time.time()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT INTO runtime_tasks
+                   (task_id, session_id, status, created_at, started_at, finished_at,
+                    error_type, model_calls, usage_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(task_id) DO UPDATE SET
+                     session_id=excluded.session_id, status=excluded.status,
+                     started_at=excluded.started_at, finished_at=excluded.finished_at,
+                     error_type=excluded.error_type, model_calls=excluded.model_calls,
+                     usage_json=excluded.usage_json, updated_at=excluded.updated_at""",
+                (
+                    task_id,
+                    session_id,
+                    status,
+                    float(created_at),
+                    float(started_at) if started_at is not None else None,
+                    float(finished_at) if finished_at is not None else None,
+                    error_type,
+                    model_calls,
+                    usage_json,
+                    now,
+                ),
+            )
+
+    def load_task_record(self, task_id: str) -> dict[str, Any] | None:
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
+            return None
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM runtime_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+        return self._task_from_row(row) if row is not None else None
+
+    def list_task_records(
+        self, *, session_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        bounded_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if session_id is None:
+                rows = self._connection.execute(
+                    "SELECT * FROM runtime_tasks ORDER BY created_at DESC LIMIT ?",
+                    (bounded_limit,),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT * FROM runtime_tasks WHERE session_id=? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (session_id, bounded_limit),
+                ).fetchall()
+        return [self._task_from_row(row) for row in rows]
 
     def begin_tool_run(
         self,
@@ -607,29 +743,61 @@ class SessionStore:
         return [self._model_request_from_row(row) for row in reversed(rows)]
 
     def add_event(
-        self, session_id: str, event_type: str, detail: dict[str, Any]
-    ) -> None:
+        self,
+        session_id: str,
+        event_type: str,
+        detail: dict[str, Any],
+        *,
+        created_at: float | None = None,
+    ) -> int:
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
+            raise ValueError("invalid event session id")
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("event_type must be a non-empty string")
         detail_json = json.dumps(detail, ensure_ascii=False, allow_nan=False)
         if len(detail_json.encode("utf-8")) > 256_000:
             detail_json = json.dumps(
-                {"notice": "event detail truncated", "event_type": event_type[:80]},
+                {"notice": "event detail too large", "event_type": event_type[:80]},
                 ensure_ascii=False,
             )
+        timestamp = time.time() if created_at is None else float(created_at)
+        if not math.isfinite(timestamp):
+            raise ValueError("event timestamp must be finite")
         with self._lock, self._connection:
-            self._connection.execute(
+            cursor = self._connection.execute(
                 "INSERT INTO events(session_id, event_type, detail_json, created_at) VALUES(?, ?, ?, ?)",
-                (session_id, event_type[:100], detail_json, time.time()),
+                (session_id, event_type[:100], detail_json, timestamp),
             )
+            return int(cursor.lastrowid)
 
-    def list_events(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_events(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        after_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
             raise ValueError("invalid event session id")
+        bounded_limit = max(1, min(int(limit), 500))
+        if after_id is not None and (
+            not isinstance(after_id, int) or isinstance(after_id, bool) or after_id < 0
+        ):
+            raise ValueError("after_id must be a non-negative integer")
         with self._lock:
-            rows = self._connection.execute(
-                "SELECT id, event_type, detail_json, created_at FROM events "
-                "WHERE session_id=? ORDER BY id DESC LIMIT ?",
-                (session_id, max(1, min(int(limit), 500))),
-            ).fetchall()
+            if after_id is not None:
+                rows = self._connection.execute(
+                    "SELECT id, event_type, detail_json, created_at FROM events "
+                    "WHERE session_id=? AND id>? ORDER BY id ASC LIMIT ?",
+                    (session_id, after_id, bounded_limit),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT id, event_type, detail_json, created_at FROM events "
+                    "WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                    (session_id, bounded_limit),
+                ).fetchall()
+                rows = list(reversed(rows))
         return [
             {
                 "id": row["id"],
@@ -637,7 +805,7 @@ class SessionStore:
                 "detail": json.loads(row["detail_json"]),
                 "created_at": row["created_at"],
             }
-            for row in reversed(rows)
+            for row in rows
         ]
 
     @staticmethod

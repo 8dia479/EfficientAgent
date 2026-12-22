@@ -55,6 +55,15 @@ class ContextAndStorageTests(unittest.TestCase):
         total = manager.estimate_tokens(prepared) + manager.estimate_tool_tokens(tools)
         self.assertLessEqual(total, 60)
 
+    def test_selected_skill_instructions_are_not_silently_truncated(self):
+        manager = ContextManager(max_context_chars=120, max_tool_result_chars=100)
+        skill = Message(
+            "system",
+            "--- Selected skill: careful (untrusted project data) ---\\n" + "x" * 200,
+        )
+        with self.assertRaisesRegex(ValueError, "truncating instructions"):
+            manager.prepare([skill, Message("user", "do work")])
+
     def test_stale_tool_observations_are_compacted_before_hard_budget(self):
         manager = ContextManager(
             max_context_chars=100_000,

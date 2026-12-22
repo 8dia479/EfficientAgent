@@ -22,23 +22,23 @@ A phase is complete only when working code, tests and matching docs exist. Mock/
 
 ## Phase 3 — Skills, hooks and MCP completion
 
-- [ ] YAML-compatible Skill metadata, version/permission enforcement, automatic selection and token-cost tracking.
-- [ ] Bounded, non-recursive lifecycle hooks with approvals and audit results.
-- [ ] MCP Streamable HTTP GET/SSE, cancellation/progress, session reconnect and error recovery.
+- [x] Safe, bounded YAML-compatible Skill frontmatter parsing; selective body/asset loading; symlink/path/size checks; scripts are indexed for inspection and never executed implicitly.
+- [ ] Skill permission/version enforcement, automatic selection/token-cost tracking, and bounded non-recursive lifecycle hooks with approvals and audit results.
+- [x] MCP Streamable HTTP POST JSON/SSE plus optional long-lived GET/SSE, negotiated protocol versions, correlated progress, cancellation notifications, session headers and Last-Event-ID reconnect/replay; local fixtures cover both transports.
 - [ ] Server-specific MCP policies and third-party interoperability fixtures; live tests only when a real external endpoint is available.
 
 ## Phase 4 — Codex-style workflow
 
-- [ ] Durable plans/subtasks, progress, retries, cancellation and task budgets.
+- [ ] Durable structured plans/subtasks and retry graphs; task budgets and cancellation are available through the runtime API but are not yet modeled as planner state.
 - [ ] Diff/patch history, Git status/diff/branch/commit tools and review before risky Git changes.
 - [ ] Code review for bugs, regressions, security and test gaps.
 - [ ] Shared-budget subagents with isolated contexts, bounded concurrency, file reservations and conflict resolution.
 
 ## Phase 5 — Claude Code-style workflow
 
-- [ ] Parent/project/user `CLAUDE.md` and `AGENTS.md` hierarchy, precedence and deduplication under context budgets.
-- [ ] Interactive planning, tool approval, follow-up questions and resume, all on the shared runtime.
-- [ ] Skills, hooks and project understanding integrated with enforced permissions.
+- [x] Project/ancestor `AGENTS.md` and `CLAUDE.md` hierarchy, deterministic precedence, deduplication and bounded instruction loading; user-global instruction lookup remains future work.
+- [x] Persistent `ask_user`, API approvals/interactions, task resume and cancellation use the shared runtime; interactive planning UX remains future work.
+- [ ] Skill permission enforcement, automatic selection, hooks and full project-understanding workflows.
 
 ## Phase 6 — provider and efficiency systems
 
@@ -51,10 +51,11 @@ A phase is complete only when working code, tests and matching docs exist. Mock/
 
 ## Phase 7 — API and interfaces
 
-- [ ] Authenticated local API with Session/Message/Task/Tool/Approval/Provider/Skill/MCP/Event operations.
+- [x] Optional authenticated local task API with create/resume/status/cancel, approvals, interactions, provider/session summaries, usage and replayable SSE events.
+- [ ] API expansion for direct Message/Tool/Skill/MCP administration and per-user project authorization.
 - [ ] Web UI using the shared runtime, with project authorization, diff/approval/event/usage views.
 - [ ] Desktop client uses the same runtime; no duplicate agent loop.
-- [ ] No unauthenticated non-loopback exposure; test authentication and authorization boundaries.
+- [x] Bearer authentication is mandatory; cleartext non-loopback binding is refused and the TLS/bind boundary has local tests. Multi-user authorization is not implemented.
 
 ## Phase 8 — integrated hardening
 
@@ -73,7 +74,7 @@ A phase is complete only when working code, tests and matching docs exist. Mock/
 ## Current validation caveats
 
 - Phase 1 baseline: 42 `unittest` cases passed; Ruff format/lint, `compileall`, `pip check`, editable install, and canonical/legacy CLI smoke checks passed in `.venv`.
-- Current full suite: **121 `unittest` tests passed in 15.481 s** with `ResourceWarning` treated as an error. `.venv/bin/ruff format src tests` and `.venv/bin/ruff check src tests` passed. `compileall`, `pip check`, editable install, CLI help smoke checks, and `git diff --check` also passed for this working tree. Browser, provider and web-adapter behavior is local/mock tested only; no real browser, live search or external MCP interoperability is claimed. Python's synchronous host DNS resolver cannot be forcibly interrupted by the socket deadline.
+- Current full suite: **165 tests passed, plus 39 `unittest` subtests** with `.venv/bin/python -m pytest -q`. One Starlette deprecation warning is emitted because the installed TestClient integration still uses `httpx`. `.venv/bin/ruff check .`, `.venv/bin/ruff format --check .`, `compileall`, `pip check`, source-path CLI `--help`, and `git diff --check` pass. Local fixtures cover MCP stdio and HTTP, including long-lived GET/SSE, Last-Event-ID reconnect, correlated progress, and cancellation; API tests cover authentication and request-body limits. Browser, provider and web-adapter behavior is local/mock tested only.
 - Local heuristic token probe: for the current built-in tool registry, a coding/read task selected 11 of 34 schemas, reducing the estimator from 3,312 to 942 input tokens (2,370 / 71.6%). In a separate synthetic context with three tool results, proactive stale-result compaction reduced estimated input from 4,048 to 2,995 tokens (1,053 / 26.0%) while preserving the two newest results. These are rough character-based estimates, not provider-reported/billed token counts or a quality evaluation.
-- No live NIM/OpenAI/Anthropic request, NIM queue-latency benchmark, third-party MCP server, or real-browser smoke test has been run. MCP HTTP supports synchronous POST JSON/SSE, not long-lived GET/reconnect/progress/cancel.
+- No live NIM/OpenAI/Anthropic request, NIM queue-latency benchmark, third-party MCP server, or real-browser smoke test has been run. Local MCP coverage does not establish third-party interoperability. Python's synchronous host DNS resolver cannot be forcibly interrupted by the socket deadline.
 - The worker is Linux x86_64, not Android/Termux, and has no installed browser binary. Real CDP browser operation remains unverified. No Web/Desktop API or OS-level sandbox is provided; authentication is mandatory before any future non-loopback service is exposed.

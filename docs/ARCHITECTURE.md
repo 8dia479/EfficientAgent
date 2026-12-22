@@ -1,6 +1,6 @@
 # EfficientAgent — Architecture and feasibility
 
-**Status:** verified core baseline; the autonomous-development mission is in progress. Interfaces remain Python 3.11 / standard-library compatible unless an optional adapter is explicitly enabled. This document distinguishes implemented behavior from planned work.
+**Status:** verified local core with an optional authenticated HTTP task API; the autonomous-development mission is in progress. Interfaces remain Python 3.11 / standard-library compatible unless an optional adapter is explicitly enabled. This document distinguishes implemented behavior from planned work.
 
 The canonical import package is `efficientagent`; the old `nexuscode` namespace and CLI remain compatibility shims. New project state/configuration uses `.efficientagent/`. Existing `.nexuscode/` state/configuration is still read where available so the rename does not discard user sessions.
 
@@ -10,25 +10,29 @@ The core runtime, JSON-RPC framing, SQLite persistence, filesystem tools, subpro
 
 No provider credentials were available during the initial build, so external API behavior is not claimed as live-verified. Provider serialization and failure behavior are tested locally; a separately configured endpoint must be smoke-tested before deployment. NVIDIA NIM is compatible through the provider configuration when the chosen NIM model supports the requested tool-calling format. That model-specific capability must be verified per deployment.
 
-MCP stdio and synchronous HTTP POST with JSON/SSE responses are implemented and locally tested. Long-lived HTTP GET event streams/reconnect, multi-user web authentication, OS-level sandboxing, and desktop packaging are materially larger security and integration tasks and remain explicitly staged below.
+MCP stdio and Streamable HTTP POST JSON/SSE plus long-lived GET/SSE event streams, replay IDs, progress, and cancellation are implemented and locally fixture-tested. The authenticated FastAPI task transport is optional and locally tested; multi-user identity/project authorization, OS-level sandboxing, and desktop packaging remain staged below.
 
 ## 2. Component architecture
 
 ```text
-CLI / future Desktop / future Web API
-                    │
-                    ▼
-       AgentRuntime (task/session state machine)
-          │          │             │
-          │          │             └── ContextManager (budgets, stale-result compaction)
-          │          └── ToolEngine ── permission gate ── files/process/web/browser/MCP tools
-          └── ModelScheduler ── bounded provider/model lanes ── Provider protocol
-                    │                                  └── OpenAI-compatible HTTP adapter
-                    └── SessionStore (SQLite checkpoints, events, tool/interactions/terminal records)
+CLI / optional authenticated FastAPI transport / future Desktop and Web clients
+                                      │
+                                      ▼
+                          RuntimeAPI (tasks, approvals, interactions, events)
+                                      │
+                                      ▼
+                         AgentRuntime (task/session state machine)
+                            │          │             │
+                            │          │             └── ContextManager (budgets, compaction)
+                            │          └── ToolEngine ── approval gate ── files/process/web/browser/MCP
+                            └── ModelScheduler ── bounded provider/model lanes ── provider protocol
+                                      │
+                                      └── SessionStore (SQLite checkpoints, events, tool/interactions/terminal records)
 
-SkillManager: discovers lightweight metadata; loads only selected SKILL.md content.
-MCPManager: approved stdio/HTTP lifecycle; discovers/registers namespaced tools and exposes resource/prompt operations.
-Future extension boundary: long-lived HTTP event streams / SubagentScheduler / authenticated API.
+Factory: composes the provider, tools, AgentRuntime, RuntimeAPI and owned MCP manager.
+SkillManager: discovers metadata safely; loads only selected SKILL.md content/assets.
+MCPManager: approved stdio/Streamable HTTP lifecycle; namespaced tools, resources and prompts.
+Future extension boundary: Web/Desktop UI, SubagentScheduler, Git workflow and multi-provider routing.
 ```
 
 The UI is a client of the same runtime; it must not implement its own agent loop. Model calls remain sequential within a task by default. Tool calls within one model response are executed as one batch; read-only calls may run concurrently, while batches containing mutations run in order.
@@ -51,8 +55,10 @@ The scheduler partitions work into provider/model lanes, limits pending leaders,
 | `context` | prepare/prune messages and tool schemas; load project guidance; estimate input tokens | Compression is deterministic, Unicode-aware heuristic budgeting includes tool schemas, and tool-call/result structure remains intact. |
 | `storage` | create/load checkpoints, model-request and tool-run ledgers, interactions, terminal sessions, events | Model requests and responses are durably journaled; a pending request can be retried, but submitted requests with unknown outcomes require review. A pending non-read-only operation is never silently replayed after a crash. |
 | `agent` | `run(task)` / `resume(session_id)` | One model response can trigger many tool executions; a new model call occurs only after the batch result is appended. Resume restores a durably completed model response, retries only requests known not to have been submitted, and pauses ambiguous submissions for review. Pending `ask_user` calls stop the whole batch and resume only after persisted response. |
-| `skills` | discover metadata and load selected skill/dependencies | Skill bodies are not inserted into every prompt; no skill script is executed implicitly. |
-| `mcp` | `MCPManager.register/unregister`; stdio and HTTP POST JSON/SSE discovery plus tool/resource/prompt calls | Connection and each remote operation require approval; external HTTP must use HTTPS; untrusted `readOnlyHint` never grants permission. |
+| `api` / `api_server` | Transport-neutral task facade and optional authenticated FastAPI/SSE transport | Tasks, approvals, interactions, cancellation, usage and event replay share the runtime; bearer auth is mandatory, non-loopback serving requires TLS, and a bundle is scoped to one workspace. |
+| `factory` | `create_provider`, `create_runtime`, owned `RuntimeBundle` | Composes the provider, AgentRuntime, RuntimeAPI, tools, store and MCP manager; configuration secrets remain environment-backed. |
+| `instructions` / `skills` | Bounded project instruction hierarchy and safe selected Skill metadata/body/asset loading | Instructions are ordered broad-to-specific within a context budget; malformed metadata, unsafe paths, oversized assets and implicit script execution fail closed. |
+| `mcp` | `MCPManager.register/unregister`; stdio and Streamable HTTP JSON/SSE, GET streams, session/replay, tool/resource/prompt calls | Connection and each remote operation require approval; HTTP is HTTPS except loopback, DNS destinations are pinned after public-address checks, redirects are blocked, cancellation is notified, and advisory `readOnlyHint` never grants permission. |
 
 ## 4. Call and persistence flow
 
@@ -91,12 +97,12 @@ File path checks reject traversal and static symlink components, and regular-fil
 
 Project instruction files, tool output, and skill content can contain prompt injection. The runtime labels these as project data and keeps permission checks outside the model. A prompt cannot grant itself filesystem or process permission. MCP servers will be treated as executable third-party code and require explicit registration and per-tool permission.
 
-The future web service must bind/authenticate intentionally, use secure session handling, CSRF/origin controls where cookies are used, enforce per-user project authorization, and never expose unauthenticated arbitrary shell access. A local-only prototype is not a production multi-user service.
+The optional FastAPI transport authenticates with a bearer token before buffering request bodies and enforces a 1,000,000-byte body limit. It refuses cleartext non-loopback binds; TLS certificate/key and a bearer secret are required for remote interfaces. Each runtime bundle is bound to one project root, but there is no user identity, per-user project authorization, or multi-tenant isolation. Treat it as a trusted single-workspace service, not a production multi-user web service; never expose arbitrary shell access without a separately validated OS sandbox.
 
 ## 7. Extension strategy
 
 - Provider adapter protocol remains independent of task state. Provider settings include endpoint, model, context/output limits, timeout/retry and caller-controlled pacing.
-- Tools are registered through `ToolEngine`, with JSON schemas, read-only classification, and permission mode. MCP stdio/HTTP tools use the same registry and are conservatively treated as side-effecting. HTTP supports POST JSON/SSE request responses and session headers; long-lived GET streams and reconnect recovery remain planned.
+- Tools are registered through `ToolEngine`, with JSON schemas, read-only classification, and permission mode. MCP stdio/HTTP tools use the same registry and are conservatively treated as side-effecting. Streamable HTTP supports POST JSON/SSE, optional GET event streams, session headers, Last-Event-ID reconnect, correlated progress and cancellation notifications; its local HTTP fixture does not establish third-party interoperability.
 - Public search adapters implement `WebSearchProvider`; the default Brave adapter reads its API key from the environment. `SafeHttpClient` is independently injectable for tests or a more restrictive deployment, and callers can register/replace provider implementations.
 - Skills are instruction bundles with metadata, dependencies and permissions. Executable skill hooks require a separate sandbox and are not implied by `SKILL.md` support.
 - Subagents share a scheduler/budget ledger and receive isolated contexts. On NIM-like queued providers, their model requests are prioritized/serialized rather than blindly fanned out.

@@ -10,7 +10,7 @@ Captured in the current coding-agent worker on 2026-12-13 UTC. Values describe t
 | Resources | About 20 GiB free on the workspace filesystem |
 | Repository utilities | `git`, `gh` available; current branch and remote ref can be inspected/pushed |
 | Browser executables | No `chromium`, `chromium-browser`, Chrome, Firefox, `adb`, or Termux utility found |
-| Browser/UI Python packages | Playwright, Selenium, `websocket-client`, `websockets`, FastAPI, Uvicorn, pytest unavailable in the current worker |
+| Browser/UI Python packages | Playwright, Selenium, `websocket-client`, `websockets` are absent. FastAPI, Uvicorn, httpx, pytest and Ruff were installed only in the project `.venv` for optional API/testing; they are not global runtime dependencies. |
 | Android/Termux indicators | No `TERMUX_*` or `ANDROID_*` environment variables; this worker is not an Android/Termux test device |
 | System pip | PEP 668 managed; use a project virtual environment for optional tooling |
 | Provider credentials | None supplied; no real NIM/OpenAI/Anthropic request was sent |
@@ -27,6 +27,6 @@ Captured in the current coding-agent worker on 2026-12-13 UTC. Values describe t
 ## Consequences for development
 
 - Keep the core runtime/test suite in the Python standard library. Optional backend dependencies must be isolated and tested in a venv.
-- The current test suite uses `unittest`. Provider and MCP tests use local fixtures; they are not live-service validation.
-- tkinter is unavailable; no Desktop UI is claimed. Web UI/API work must be optional and must enforce authentication and project authorization before any non-loopback exposure.
+- Tests are written primarily with `unittest` and run under pytest in the project `.venv`. Provider, HTTP API and MCP tests use local fixtures; they are not live-service validation.
+- tkinter is unavailable; no Desktop or Web UI is claimed. The optional FastAPI task API requires bearer authentication and TLS for non-loopback binds, but does not implement per-user/project authorization or multi-tenant isolation.
 - Browser automation cannot be validated against a real engine in this worker. Tests must clearly distinguish fake CDP protocol fixtures from real browser smoke tests.

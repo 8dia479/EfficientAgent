@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from nexuscode.errors import PermissionDenied
-from nexuscode.mcp import MCPError, MCPManager, MCPServerConfig, MCPStdioClient
+from nexuscode.mcp import (
+    MCPError,
+    MCPHttpClient,
+    MCPManager,
+    MCPServerConfig,
+    MCPStdioClient,
+)
 from nexuscode.models import ToolCall, ToolDefinition
 from nexuscode.tools import ToolEngine
 
@@ -50,6 +58,12 @@ for line in sys.stdin:
     elif method == "tools/call":
         name = params.get("name")
         text = params.get("arguments", {}).get("text", "")
+        progress_token = params.get("_meta", {}).get("progressToken")
+        if progress_token is not None:
+            send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                "progressToken": progress_token, "progress": 1, "total": 2,
+                "message": "working"
+            }})
         value = text[::-1] if name == "reverse" else "echo:" + text
         send({"jsonrpc": "2.0", "id": request_id, "result": {
             "content": [{"type": "text", "text": value}], "isError": False
@@ -93,6 +107,42 @@ for line in sys.stdin:
         time.sleep(10)
 """
 
+MCP_CANCEL_FIXTURE = r"""
+import json
+import sys
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "cancel", "version": "1"}
+        }})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "tools": [{"name": "slow", "inputSchema": {
+                "type": "object", "properties": {}, "additionalProperties": False
+            }}]
+        }})
+    elif method in {"slow", "tools/call"}:
+        request_id = request["id"]
+        while True:
+            notification = json.loads(sys.stdin.readline())
+            if notification.get("method") == "notifications/cancelled":
+                send({"jsonrpc": "2.0", "id": request_id, "error": {
+                    "code": -32800, "message": "cancelled"
+                }})
+                break
+    else:
+        send({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}})
+"""
+
 
 class MCPTests(unittest.TestCase):
     def setUp(self):
@@ -112,6 +162,7 @@ class MCPTests(unittest.TestCase):
 
     def test_multi_server_discovery_calls_resources_prompts_and_unload(self):
         approvals = []
+        progress_events = []
         engine = ToolEngine(
             self.root,
             approval_callback=lambda operation, details: (
@@ -119,6 +170,11 @@ class MCPTests(unittest.TestCase):
             ),
         )
         manager = MCPManager(engine, self.root)
+        manager.set_progress_callback(
+            lambda server, context, progress: progress_events.append(
+                (server, dict(context), dict(progress))
+            )
+        )
         try:
             first_names = manager.register(self.config("demo"))
             second_names = manager.register(self.config("other"))
@@ -152,6 +208,10 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(reverse.content, "cba")
             self.assertIn("mcp_server_start", approvals)
             self.assertGreaterEqual(approvals.count("mcp_tool_call"), 2)
+            self.assertEqual(len(progress_events), 2)
+            self.assertEqual(progress_events[0][0], "demo")
+            self.assertEqual(progress_events[0][2]["message"], "working")
+            self.assertNotIn("progressToken", progress_events[0][2])
 
             resources = manager.list_resources("demo")
             self.assertEqual(resources[0]["uri"], "fixture://hello")
@@ -166,6 +226,228 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(len(manager.list_servers()), 1)
         finally:
             manager.close()
+
+    def test_stdio_progress_callback_receives_correlated_progress(self):
+        client = MCPStdioClient(self.config(), project_root=self.root)
+        progress = []
+        try:
+            client.start()
+            result = client.call_tool(
+                "echo", {"text": "hello"}, progress_callback=progress.append
+            )
+            self.assertEqual(result, "echo:hello")
+            self.assertEqual(len(progress), 1)
+            self.assertEqual(progress[0]["progress"], 1)
+            self.assertEqual(progress[0]["total"], 2)
+            self.assertEqual(progress[0]["message"], "working")
+            self.assertIn("progressToken", progress[0])
+        finally:
+            client.close()
+
+    def test_stdio_cancellation_notifies_server_without_closing_client(self):
+        config = MCPServerConfig(
+            name="cancel",
+            command=(sys.executable, "-u", "-c", MCP_CANCEL_FIXTURE),
+            cwd=".",
+            timeout_seconds=3,
+        )
+        client = MCPStdioClient(config, project_root=self.root)
+        cancellation = threading.Event()
+        errors = []
+        try:
+            client.start()
+
+            def make_slow_request():
+                try:
+                    client.request("slow", cancellation_event=cancellation)
+                except MCPError as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=make_slow_request)
+            worker.start()
+            time.sleep(0.1)
+            cancellation.set()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cancelled", str(errors[0]))
+            self.assertTrue(client.is_running)
+            self.assertEqual(client.request("next"), {"ok": True})
+        finally:
+            client.close()
+
+    def test_mcp_manager_propagates_tool_cancellation_context(self):
+        approved_call = threading.Event()
+
+        def approve(operation, _details):
+            if operation == "mcp_tool_call":
+                approved_call.set()
+            return True
+
+        engine = ToolEngine(self.root, approval_callback=approve)
+        manager = MCPManager(engine, self.root)
+        config = MCPServerConfig(
+            name="cancel",
+            command=(sys.executable, "-u", "-c", MCP_CANCEL_FIXTURE),
+            cwd=".",
+            timeout_seconds=3,
+        )
+        cancellation = threading.Event()
+        results = []
+        try:
+            names = manager.register(config)
+
+            def execute_slow_tool():
+                results.append(
+                    engine.execute_one(
+                        ToolCall("managed-cancel", names[0], {}),
+                        execution_context={"cancellation_event": cancellation},
+                    )
+                )
+
+            worker = threading.Thread(target=execute_slow_tool)
+            worker.start()
+            self.assertTrue(approved_call.wait(2))
+            time.sleep(0.1)
+            cancellation.set()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].is_error)
+            self.assertTrue(manager.list_servers()[0]["running"])
+        finally:
+            manager.close()
+
+    def test_http_get_sse_progress_and_last_event_id_reconnect(self):
+        progress = []
+        progress_enqueued = threading.Event()
+        progress_written = threading.Event()
+        callback_received = threading.Event()
+        reconnect_ids_event = threading.Event()
+        captured = {"token": None}
+        reconnect_ids = []
+        get_count = 0
+        get_lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send_json(self, value):
+                body = json.dumps(value).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                message = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                method = message.get("method")
+                if method == "initialize":
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "serverInfo": {"name": "sse", "version": "1"},
+                            },
+                        }
+                    )
+                elif method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif method == "ping":
+                    captured["token"] = message["params"]["_meta"]["progressToken"]
+                    progress_enqueued.set()
+                    if not progress_written.wait(3) or not callback_received.wait(3):
+                        self.send_error(504)
+                        return
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {"ok": True},
+                        }
+                    )
+                else:
+                    self.send_error(404)
+
+            def do_GET(self):
+                nonlocal get_count
+                with get_lock:
+                    get_count += 1
+                    current = get_count
+                if current == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    if not progress_enqueued.wait(3):
+                        return
+                    event = {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": captured["token"],
+                            "progress": 1,
+                            "total": 4,
+                            "message": "stream update",
+                        },
+                    }
+                    try:
+                        self.wfile.write(
+                            ("id: evt-1\ndata: " + json.dumps(event) + "\n\n").encode(
+                                "utf-8"
+                            )
+                        )
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    progress_written.set()
+                else:
+                    reconnect_ids.append(self.headers.get("Last-Event-ID"))
+                    reconnect_ids_event.set()
+                    self.send_response(405)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = MCPHttpClient(
+            MCPServerConfig(
+                name="sse_demo",
+                transport="http",
+                url=f"http://127.0.0.1:{server.server_port}/mcp",
+                timeout_seconds=3,
+            ),
+            project_root=self.root,
+        )
+
+        def record_progress(params):
+            progress.append(dict(params))
+            callback_received.set()
+
+        try:
+            client.start()
+            result = client.request("ping", progress_callback=record_progress)
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(len(progress), 1)
+            self.assertEqual(progress[0]["progress"], 1)
+            self.assertEqual(progress[0]["total"], 4)
+            self.assertTrue(reconnect_ids_event.wait(3))
+            self.assertEqual(reconnect_ids, ["evt-1"])
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_http_streamable_post_json_sse_session_and_auth(self):
         received = []
@@ -306,7 +588,7 @@ class MCPTests(unittest.TestCase):
             thread.join(timeout=2)
 
         self.assertEqual(received[0][1]["method"], "initialize")
-        self.assertEqual(received[0][1]["params"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(received[0][1]["params"]["protocolVersion"], "2025-11-25")
         self.assertNotIn("mcp-protocol-version", received[0][2])
         self.assertEqual(received[0][2]["authorization"], "Bearer local-auth")
         self.assertEqual(received[2][2]["mcp-session-id"], "session-123")
@@ -394,6 +676,109 @@ class MCPTests(unittest.TestCase):
             target.server_close()
             target_thread.join(timeout=2)
 
+    def test_http_cancellation_sends_notification_and_preserves_session(self):
+        slow_started = threading.Event()
+        cancellation_received = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send_json(self, message):
+                body = json.dumps(message).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                message = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                method = message.get("method")
+                if method == "initialize":
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "serverInfo": {"name": "cancel", "version": "1"},
+                            },
+                        }
+                    )
+                elif method in {"notifications/initialized", "notifications/cancelled"}:
+                    if method == "notifications/cancelled":
+                        cancellation_received.set()
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif method == "slow":
+                    slow_started.set()
+                    if not cancellation_received.wait(3):
+                        self.send_error(504)
+                        return
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {"done": True},
+                        }
+                    )
+                elif method == "after":
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {"ok": True},
+                        }
+                    )
+                else:
+                    self.send_error(404)
+
+            def log_message(self, *_args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = MCPHttpClient(
+            MCPServerConfig(
+                name="http_cancel",
+                transport="http",
+                url=f"http://127.0.0.1:{server.server_port}/mcp",
+                timeout_seconds=3,
+            ),
+            project_root=self.root,
+        )
+        cancellation = threading.Event()
+        errors = []
+
+        def make_slow_request():
+            try:
+                client.request("slow", cancellation_event=cancellation)
+            except MCPError as exc:
+                errors.append(exc)
+
+        try:
+            client.start()
+            worker = threading.Thread(target=make_slow_request)
+            worker.start()
+            self.assertTrue(slow_started.wait(2))
+            cancellation.set()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cancelled", str(errors[0]))
+            self.assertTrue(cancellation_received.is_set())
+            self.assertTrue(client.is_running)
+            self.assertEqual(client.request("after"), {"ok": True})
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_http_rejects_unsupported_protocol_version(self):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -466,6 +851,56 @@ class MCPTests(unittest.TestCase):
                 name="whitespace_url",
                 transport="http",
                 url="https://example.invalid/private path",
+            )
+
+    def test_http_endpoint_rejects_private_dns_results_and_pins_public_ip(self):
+        client = MCPHttpClient(
+            MCPServerConfig(
+                name="dns_check",
+                transport="http",
+                url="https://service.example.com/mcp",
+            ),
+            project_root=self.root,
+        )
+        private_records = [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("10.0.0.8", 443),
+            ),
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", 443),
+            ),
+        ]
+        with (
+            patch(
+                "efficientagent.mcp.socket.getaddrinfo", return_value=private_records
+            ),
+            self.assertRaisesRegex(MCPError, "non-public IP"),
+        ):
+            client._resolve_endpoint()
+
+        public_records = [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", 443),
+            ),
+        ]
+        with patch(
+            "efficientagent.mcp.socket.getaddrinfo", return_value=public_records
+        ):
+            self.assertEqual(
+                client._resolve_endpoint(),
+                ("https", 443, "service.example.com", "8.8.8.8"),
             )
 
     def test_http_registration_requires_approval_before_connecting(self):

@@ -6,9 +6,9 @@ The canonical Python package and CLI are `efficientagent`. The former `nexuscode
 
 ## Implemented today
 
-Covered by the standard-library test suite (local mocks; live external compatibility is stated separately):
+Covered by the automated test suite (primarily local fixtures; live external compatibility is stated separately):
 
-- Provider-neutral, resumable multi-step `AgentRuntime` and OpenAI-compatible HTTP provider (usable with NVIDIA NIM endpoints when the selected model supports tool calling).
+- Provider-neutral, resumable multi-step `AgentRuntime`, OpenAI-compatible HTTP provider, and public provider/runtime factories (usable with NVIDIA NIM endpoints when the selected model supports tool calling). The transport-neutral `RuntimeAPI` manages asynchronous tasks, cancellation, approvals, user interactions, event replay, sessions, and usage.
 - Batched tool calls, task/process model-call budgets, cross-task exact in-flight deduplication, bounded per-provider/model queues, adaptive concurrency, request pacing, retry jitter, `Retry-After` handling, provider rate-limit headers, latency/queue/throughput metrics, and provider-reported token usage.
 - Task-focused tool schemas: the Agent starts with a small coding toolset and can call `discover_tools` to load additional built-in/MCP definitions on demand. Older tool outputs are compacted in request context; context has character/token caps and recent results are preserved.
 - SQLite session checkpoints/resume, persisted user questions/answers, audit/progress events, a durable model-request ledger, and conservative non-replay of ambiguous requests and interrupted side effects.
@@ -16,23 +16,52 @@ Covered by the standard-library test suite (local mocks; live external compatibi
 - Approval-gated one-shot argv execution and managed background processes with optional POSIX PTYs. Timeouts, process-group cleanup, bounded stdout/stderr rings, environment credential filtering, reconnectable session records, and explicit user approval for start/write/stop are implemented.
 - Replaceable browser backend contract and local CDP implementation with loopback-only DevTools endpoints, per-request public-URL interception, ownership/state persistence, bounded extraction/screenshots, untrusted page-data notices, and approval gates for state-changing actions. CDP protocol tests use a mock; no real browser is installed here.
 - Public web search through a replaceable provider interface (Brave adapter included) and bounded `http_fetch` for GET/POST. The standard-library HTTP client validates redirects, pins public IPs, blocks private/special-use destinations and nonstandard ports, bounds MIME/size/time/retry, and labels returned content untrusted. POST and cross-origin redirects require approval.
-- Selective `SKILL.md` discovery/loading, root-level `AGENTS.md` / `CLAUDE.md` guidance, MCP stdio and synchronous HTTP POST JSON/SSE, session headers, tool/resource/prompt operations, and approval checks.
+- Safe, selective Claude `SKILL.md` discovery/loading and bounded asset reads; root/ancestor `AGENTS.md` and `CLAUDE.md` guidance with deterministic precedence and context-budget checks.
+- MCP stdio and Streamable HTTP (JSON/SSE POST plus optional long-lived GET/SSE), negotiated protocol versions, session headers, replay via `Last-Event-ID`, correlated progress and cancellation notifications, and approved tool/resource/prompt operations. HTTP endpoints are DNS-pinned after public-address validation; redirects are not followed.
 - CLI commands for task/session usage, event/scheduler metrics, pending user questions, and managed terminal list/start/read/write/resize/stop.
 
-Still incomplete: a structured durable planner, cancellation controls, Git inspection/change operations, true subagent orchestration with conflict isolation, full provider matrix (including Anthropic-native), MCP long-lived GET/SSE reconnect/progress/cancel, authenticated API/Web/Desktop clients, and OS-level sandboxing. The filesystem/network/process checks are defense-in-depth, not an OS sandbox or a guarantee against hostile concurrent processes or compromised public services. Real-browser and third-party MCP/provider interoperability remain unverified. See [docs/MISSION_PLAN.md](docs/MISSION_PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
+Still incomplete: a durable structured planner, Git inspection/change operations, true subagent orchestration with conflict isolation, a broader provider matrix (including Anthropic-native), lifecycle hooks, Web/Desktop clients, per-user multi-project authorization, and OS-level sandboxing. The filesystem/network/process checks are defense-in-depth, not an OS sandbox or a guarantee against hostile concurrent processes or compromised public services. Real-browser and third-party MCP/provider interoperability remain unverified. See [docs/MISSION_PLAN.md](docs/MISSION_PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Install and test
 
-Python 3.11+ is required; the runtime currently has no mandatory third-party dependencies.
+Python 3.11+ is required; the runtime has no mandatory third-party dependencies. The optional authenticated HTTP transport uses FastAPI and Uvicorn.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e .
+# Optional: install the authenticated FastAPI/Uvicorn transport.
+python -m pip install -e '.[api]'
 python -m unittest discover -s tests -v
 ```
 
 The canonical entry point is `efficientagent`; `nexuscode` remains an alias during migration.
+
+## Authenticated API
+
+`RuntimeAPI` is transport-neutral and is available from `create_runtime`. The optional FastAPI transport provides task creation/resume/status/cancel, approval responses, interaction answers, provider/session summaries, and replayable task events over SSE. To serve it, install `efficientagent[api]` and configure a provider in `.efficientagent/config.toml`:
+
+```python
+import os
+from pathlib import Path
+
+from efficientagent.api_server import run_api_server
+from efficientagent.config import load_config
+from efficientagent.factory import create_runtime
+
+project = Path(".").resolve()
+bundle = create_runtime(project, load_config(project))
+try:
+    run_api_server(
+        bundle.api,
+        token=os.environ["EFFICIENTAGENT_API_TOKEN"],
+        host="127.0.0.1",
+    )
+finally:
+    bundle.close()
+```
+
+The bearer token must be 32–4096 characters and should be stored only in the environment or a secret manager. Authentication is checked before request bodies are buffered, and each body is limited to 1,000,000 bytes. The default loopback binding uses HTTP; any non-loopback binding is refused without both a bearer token and TLS certificate/key. One `RuntimeBundle` is scoped to one project workspace; multi-user identity, per-user project authorization, Web UI, and Desktop clients are not included.
 
 ## Configuration
 
@@ -86,7 +115,7 @@ If `.efficientagent/config.toml` is absent, an existing `.nexuscode/config.toml`
 
 The provider model ID is endpoint-specific; configure it from the provider's current model catalog. Scheduler budgets count logical model requests; bounded provider retries may add HTTP attempts. The scheduler uses additive concurrency increase/multiplicative decrease, a bounded queue, exact in-flight deduplication, and request pacing. OpenAI-compatible retries honor numeric or HTTP-date `Retry-After` values within a bounded policy, use jittered backoff otherwise, and feed 429/overload feedback to the active scheduler. Rate-limit headers and request IDs are exposed in bounded local metrics. These behaviors are tested with local fixtures; no live NIM response or NIM queue-time improvement is claimed. Inspect persisted events with `efficientagent --project . events SESSION_ID`.
 
-MCP connections, remote tool calls, resource reads, and prompt retrieval require approval. MCP HTTP requires HTTPS except for loopback, blocks redirects, and currently supports synchronous POST JSON/SSE—not long-lived GET streams, progress/cancel, or reconnect recovery. The runtime does not claim full MCP interoperability.
+MCP connections, remote tool calls, resource reads, and prompt retrieval require approval. MCP HTTP requires HTTPS except for loopback, blocks redirects, resolves and pins public IP addresses, supports JSON/SSE POST responses and an optional long-lived GET/SSE stream, and replays from the last SSE event ID after disconnects. Progress is correlated to the active request; task cancellation sends `notifications/cancelled` without automatically killing the server connection. Expired HTTP sessions and uncertain side effects are not silently replayed. The runtime does not claim full MCP interoperability; no third-party MCP endpoint has been validated.
 
 `web_search` uses the `brave` provider by default and reads its credential only from `BRAVE_SEARCH_API_KEY`; without it, configure a custom `WebSearchProvider` through `ToolEngine` or web search returns a configuration error. `http_fetch` connects directly (it does not use environment proxy settings), defaults to public DNS destinations and TCP ports 80/443, blocks credential-like URL query keys and HTTPS-to-HTTP redirects, and requires approval before POST or cross-origin redirect requests. MIME allowlists are text/JSON/XML only; compressed responses are rejected rather than decompressed. The response body is raw UTF-8-decoded text (including raw HTML, if returned) and is untrusted data, not executable markup. OS DNS resolution uses the host resolver and cannot be forcibly interrupted by Python's socket timeout; network connect/transfer, retries, and redirects use bounded deadlines, excluding time spent waiting for explicit cross-origin approval. No live Brave/Search API request has been validated in this environment.
 
@@ -111,7 +140,7 @@ efficientagent --project . terminal-read TERMINAL_ID
 efficientagent --project . terminal-stop TERMINAL_ID
 ```
 
-Workspace writes, argv command execution, managed terminal start/write/stop, sensitive browser actions, MCP startup/calls/resource reads, HTTP POST requests, and cross-origin HTTP redirects require explicit interactive approval. Direct public GET fetches and search calls can contact external services without an approval prompt; search queries are sent to the configured provider. Use `--no-approve` to deny approval-gated operations in non-interactive automation. This approval model is not an OS sandbox. Persistent `ask_user` questions pause the Agent; answer with `respond` to continue the same saved session. CLI progress and scheduler snapshots are persisted and readable with `events`. Interactive chat, durable planning, cancellation controls, remote API, and UI clients remain planned.
+Workspace writes, argv command execution, managed terminal start/write/stop, sensitive browser actions, MCP startup/calls/resource reads, HTTP POST requests, and cross-origin HTTP redirects require explicit approval. Direct public GET fetches and search calls can contact external services without an approval prompt; search queries are sent to the configured provider. Use `--no-approve` to deny approval-gated operations in non-interactive automation. This approval model is not an OS sandbox. Persistent `ask_user` questions pause the Agent; answer with `respond` to continue the same saved session. CLI progress and scheduler snapshots are persisted and readable with `events`; the Runtime API additionally supports task cancellation and replayable SSE events. Durable planning, Git operations, and UI clients remain planned.
 
 ## Development status
 
